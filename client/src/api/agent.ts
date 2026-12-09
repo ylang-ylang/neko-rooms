@@ -11,39 +11,71 @@ export interface AgentKey {
   active_connections: number;
 }
 
-export interface IssuedAgentKey {
-  key_id: string;
-  key: string;
+export interface AgentPrompt {
   room_name: string;
+  request_url: string;
+  prompt: string;
+}
+
+export interface AgentApprovalRequest {
+  request_id: string;
+  user_code: string;
+  room_name: string;
+  label: string;
   created_at: string;
   expires_at: string;
-  cdp_url: string;
-  prompt: string;
+}
+
+export interface ApproveAgentRequestPayload {
+  ttl_seconds: number;
+  label?: string;
 }
 
 // Same-origin cookies (or browser-cached BasicAuth in basic mode); never set auth headers.
 const api = axios.create({ timeout: 15000 })
 installManagerAuthInterceptor(api)
 
-function roomKeysUrl(roomName: string): string {
-  return `${managerBasePath}/api/agent/rooms/${encodeURIComponent(roomName)}/keys`
+function roomAgentBaseUrl(roomName: string): string {
+  return `${managerBasePath}/api/agent/rooms/${encodeURIComponent(roomName)}`
 }
 
-export async function createAgentKey(roomName: string, ttlSeconds: number, label: string): Promise<IssuedAgentKey> {
-  const response = await api.post<IssuedAgentKey>(roomKeysUrl(roomName), {
-    ttl_seconds: ttlSeconds,
-    ...(label.trim() ? { label: label.trim() } : {}),
-  })
+export async function getAgentPrompt(roomName: string): Promise<AgentPrompt> {
+  const response = await api.get<AgentPrompt>(`${roomAgentBaseUrl(roomName)}/prompt`)
   return response.data
 }
 
+export async function listAgentRequests(roomName: string): Promise<AgentApprovalRequest[]> {
+  const response = await api.get<{ requests: AgentApprovalRequest[] }>(`${roomAgentBaseUrl(roomName)}/requests`)
+  return response.data.requests
+}
+
+export async function approveAgentRequest(
+  roomName: string,
+  requestId: string,
+  payload: ApproveAgentRequestPayload,
+): Promise<AgentKey> {
+  const label = payload.label ? payload.label.trim() : ''
+  const response = await api.post<AgentKey>(
+    `${roomAgentBaseUrl(roomName)}/requests/${encodeURIComponent(requestId)}/approve`,
+    {
+      ttl_seconds: payload.ttl_seconds,
+      ...(label ? { label } : {}),
+    },
+  )
+  return response.data
+}
+
+export async function denyAgentRequest(roomName: string, requestId: string): Promise<void> {
+  await api.post(`${roomAgentBaseUrl(roomName)}/requests/${encodeURIComponent(requestId)}/deny`)
+}
+
 export async function listAgentKeys(roomName: string): Promise<AgentKey[]> {
-  const response = await api.get<{ keys: AgentKey[] }>(roomKeysUrl(roomName))
+  const response = await api.get<{ keys: AgentKey[] }>(`${roomAgentBaseUrl(roomName)}/keys`)
   return response.data.keys
 }
 
 export async function revokeAgentKey(roomName: string, keyId: string): Promise<void> {
-  await api.delete(`${roomKeysUrl(roomName)}/${encodeURIComponent(keyId)}`)
+  await api.delete(`${roomAgentBaseUrl(roomName)}/keys/${encodeURIComponent(keyId)}`)
 }
 
 export function agentErrorMessage(error: unknown): string {

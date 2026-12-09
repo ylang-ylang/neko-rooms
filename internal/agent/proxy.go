@@ -19,17 +19,37 @@ import (
 
 var containerID = regexp.MustCompile(`^[0-9a-f]{12}$`)
 
+func extractBearerToken(r *http.Request) (string, bool) {
+	authorization := r.Header.Values("Authorization")
+	if len(authorization) != 1 {
+		return "", false
+	}
+	parts := strings.Fields(authorization[0])
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || parts[1] == "" {
+		return "", false
+	}
+	return parts[1], true
+}
+
 // ServeHTTP is mounted outside native admin authentication. It never reads
 // Basic credentials, cookies or query parameters to authenticate an agent.
 func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	authorization := r.Header.Values("Authorization")
-	var token string
-	if len(authorization) == 1 {
-		parts := strings.Fields(authorization[0])
-		if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
-			token = parts[1]
-		}
+	rest := chi.URLParam(r, "*")
+	if rest == "agent/requests" {
+		m.handleCreateRequest(w, r)
+		return
 	}
+	if strings.HasPrefix(rest, "agent/requests/") {
+		requestID := strings.TrimPrefix(rest, "agent/requests/")
+		if requestID == "" || strings.Contains(requestID, "/") {
+			http.NotFound(w, r)
+			return
+		}
+		m.handlePollRequest(w, r, requestID)
+		return
+	}
+
+	token, _ := extractBearerToken(r)
 	room := chi.URLParam(r, "roomName")
 	record, session, err := m.registry.acquire(r.Context(), token, room)
 	if err != nil {

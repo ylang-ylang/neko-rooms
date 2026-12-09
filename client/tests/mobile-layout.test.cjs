@@ -118,9 +118,10 @@ test('dialogs wrap buttons, stack columns on xs, and prevent narrow-screen horiz
   assert.match(create.styles[0].content, /\.create-actions\s*\{\s*gap:\s*8px;\s*\}/)
 
   const agent = parseSfc('src/components/AgentAccess.vue')
-  assert.match(agent.template.content, /class="create-key-btn my-4"/)
-  assert.match(agent.styles[0].content, /\.create-key-btn\s*\{[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;/s)
-  assert.match(agent.styles[0].content, /\.create-key-btn\s*::v-deep\s*\.v-btn__content\s*\{[^}]*white-space:\s*normal;/s)
+  assert.match(agent.template.content, /class="copy-prompt-btn my-3"/)
+  assert.match(agent.styles[0].content, /\.copy-prompt-btn\s*\{[^}]*max-width:\s*100%;[^}]*white-space:\s*normal;/s)
+  assert.match(agent.styles[0].content, /\.copy-prompt-btn\s*::v-deep\s*\.v-btn__content\s*\{[^}]*white-space:\s*normal;/s)
+  assert.match(agent.styles[0].content, /@media \(max-width: 599px\)\s*\{[\s\S]*\.pending-request-main\s*\{[^}]*flex-direction:\s*column;/s)
 
   const pull = parseSfc('src/components/Pull.vue')
   assert.match(pull.template.content, /<v-card-actions class="pull-actions flex-wrap justify-end">/)

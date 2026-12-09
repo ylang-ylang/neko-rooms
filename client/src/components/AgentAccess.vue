@@ -3,68 +3,158 @@
     <v-card>
       <v-card-title class="headline text-break">Agent · {{ roomName }}</v-card-title>
       <v-card-text>
-        <v-alert type="info" outlined dense>
-          Temporary keys authorize Agent access to this room only. Restarting Manager invalidates all temporary keys.
+        <v-alert type="info" outlined dense class="mb-4">
+          Zero keys in chat: paste this short prompt to your Agent, wait for its verification code below, and tap Approve. Restarting Manager invalidates all temporary keys.
         </v-alert>
 
-        <v-row dense>
-          <v-col cols="12" sm="4">
-            <v-select v-model="ttlSeconds" :items="ttlPresets" label="Lifetime" outlined dense
-              :disabled="creating" hide-details />
-          </v-col>
-          <v-col cols="12" sm="8">
-            <v-text-field v-model="label" label="Label (optional)" outlined dense
-              :disabled="creating" hide-details />
-          </v-col>
-        </v-row>
-        <v-btn class="create-key-btn my-4" color="primary" :loading="creating" :disabled="busy"
-          @click="CreateKey">
-          Create temporary key and copy instructions
-        </v-btn>
-        <v-alert v-if="createError" type="error" outlined dense role="alert">{{ createError }}</v-alert>
-
-        <section v-if="issued" class="mb-6" aria-label="New Agent instructions">
-          <div class="text-break">Room: {{ issued.room_name }}</div>
-          <div class="mb-2">Expires (local time): {{ formatTime(issued.expires_at) }}</div>
-          <label for="agent-prompt" class="d-block mb-1">Instructions (shown once; copy and give to your Agent)</label>
-          <textarea id="agent-prompt" ref="prompt" class="agent-prompt" :value="issued.prompt"
-            readonly rows="8" spellcheck="false" />
-          <v-btn small outlined class="my-2" @click="CopyPrompt">Copy instructions</v-btn>
+        <section class="mb-5" aria-label="Agent instructions">
+          <div class="d-flex align-center flex-wrap mb-2">
+            <h3 class="text-subtitle-1">1. Copy Agent instructions</h3>
+            <v-spacer />
+            <v-btn v-if="promptError" text small :loading="promptLoading" @click="LoadPrompt">Retry</v-btn>
+          </div>
+          <v-progress-linear v-if="promptLoading" indeterminate aria-label="Loading Agent instructions" class="mb-2" />
+          <v-alert v-if="promptError" type="error" outlined dense role="alert">{{ promptError }}</v-alert>
+          <textarea
+            id="agent-prompt"
+            ref="prompt"
+            class="agent-prompt"
+            :value="promptText"
+            readonly
+            rows="5"
+            spellcheck="false"
+            aria-label="Short zero-secret Agent instructions"
+          />
+          <v-btn
+            class="copy-prompt-btn my-3"
+            color="primary"
+            :disabled="!promptText || promptLoading"
+            @click="CopyPrompt"
+          >
+            <v-icon left small>mdi-content-copy</v-icon>
+            Copy Agent instructions
+          </v-btn>
           <v-alert v-if="copyStatus === 'copied'" type="success" outlined dense role="status">
-            Instructions copied. Paste them into your Agent.
+            Instructions copied. Paste them into your Agent and wait for its verification code below.
           </v-alert>
           <v-alert v-else-if="copyStatus === 'manual'" type="warning" outlined dense role="status">
             Automatic copy failed. The instructions are selected. Press Ctrl+C (Mac: ⌘C), or copy using the system menu.
           </v-alert>
-          <div class="text-caption">Closing this dialog does not revoke the key. Later you can view its expiration or revoke it, but cannot retrieve these instructions again.</div>
         </section>
 
-        <div class="d-flex align-center flex-wrap">
-          <h3 class="text-subtitle-1">Active keys</h3>
-          <v-spacer />
-          <v-btn text small :loading="loading" :disabled="busy" @click="LoadKeys">Refresh list</v-btn>
-        </div>
-        <div class="text-caption mb-2">Connection counts reflect the latest refresh. Revoking a key disconnects all of its connections.</div>
-        <v-alert v-if="listError" type="error" outlined dense role="alert">{{ listError }}</v-alert>
-        <v-alert v-if="revokeError" type="error" outlined dense role="alert">{{ revokeError }}</v-alert>
-        <v-progress-linear v-if="loading" indeterminate aria-label="Loading active keys" />
-        <v-simple-table v-if="keys.length" dense class="agent-keys-table">
-          <thead>
-            <tr><th>Label</th><th>Expires (local time)</th><th>Connections</th><th>Actions</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="key in keys" :key="key.key_id">
-              <td class="text-break">{{ key.label || 'Unnamed' }}</td>
-              <td>{{ formatTime(key.expires_at) }}</td>
-              <td>{{ key.active_connections }}</td>
-              <td>
-                <v-btn small text color="error" :loading="revoking === key.key_id" :disabled="busy"
-                  :aria-label="'Revoke ' + (key.label || 'Unnamed key')" @click="RevokeKey(key.key_id)">Revoke</v-btn>
-              </td>
-            </tr>
-          </tbody>
-        </v-simple-table>
-        <div v-else-if="!loading && !listError" class="py-3">This room has no active keys.</div>
+        <section class="mb-5" aria-label="Pending approval requests">
+          <div class="d-flex align-center flex-wrap mb-2">
+            <h3 class="text-subtitle-1">2. Pending approvals</h3>
+            <v-chip v-if="requests.length" x-small color="amber darken-2" dark class="ml-2">
+              {{ requests.length }}
+            </v-chip>
+            <v-spacer />
+            <v-btn text small :loading="requestsLoading" :disabled="busy" @click="LoadRequests(false)">Refresh</v-btn>
+          </div>
+          <div class="approval-ttl-row mb-3">
+            <v-select
+              v-model="ttlSeconds"
+              :items="ttlPresets"
+              label="Lifetime when approving"
+              outlined
+              dense
+              hide-details
+              class="approval-ttl-select"
+              :disabled="busy"
+            />
+          </div>
+          <v-alert v-if="requestsError" type="error" outlined dense role="alert">{{ requestsError }}</v-alert>
+          <v-alert v-if="actionError" type="error" outlined dense role="alert">{{ actionError }}</v-alert>
+          <div v-if="requests.length" class="pending-requests-list">
+            <v-sheet
+              v-for="req in requests"
+              :key="req.request_id"
+              outlined
+              rounded
+              class="pending-request-card pa-3 mb-2"
+            >
+              <div class="pending-request-main">
+                <div class="pending-request-info">
+                  <span class="user-code-badge" :aria-label="'Verification code ' + req.user_code">
+                    {{ req.user_code }}
+                  </span>
+                  <div class="pending-request-meta">
+                    <div class="font-weight-medium text-break">{{ req.label || '(unlabeled)' }}</div>
+                    <div class="text-caption grey--text text--lighten-1">
+                      Expires {{ formatTime(req.expires_at) }}
+                    </div>
+                  </div>
+                </div>
+                <div class="pending-request-actions">
+                  <v-btn
+                    small
+                    color="success"
+                    :loading="actingId === req.request_id && actingType === 'approve'"
+                    :disabled="busy"
+                    :aria-label="'Approve ' + req.user_code"
+                    @click="ApproveRequest(req.request_id)"
+                  >
+                    Approve
+                  </v-btn>
+                  <v-btn
+                    small
+                    outlined
+                    color="error"
+                    :loading="actingId === req.request_id && actingType === 'deny'"
+                    :disabled="busy"
+                    :aria-label="'Deny ' + req.user_code"
+                    @click="DenyRequest(req.request_id)"
+                  >
+                    Deny
+                  </v-btn>
+                </div>
+              </div>
+            </v-sheet>
+          </div>
+          <div v-else-if="!requestsLoading && !requestsError" class="text-body-2 grey--text py-2">
+            Waiting for Agent requests... Paste the prompt above to your Agent.
+          </div>
+        </section>
+
+        <section aria-label="Active keys">
+          <div class="d-flex align-center flex-wrap">
+            <h3 class="text-subtitle-1">Active keys</h3>
+            <v-spacer />
+            <v-btn text small :loading="loading" :disabled="busy" @click="LoadKeys">Refresh list</v-btn>
+          </div>
+          <div class="text-caption mb-2">
+            Connection counts reflect the latest refresh. Revoking a key disconnects all of its connections.
+          </div>
+          <v-alert v-if="listError" type="error" outlined dense role="alert">{{ listError }}</v-alert>
+          <v-alert v-if="revokeError" type="error" outlined dense role="alert">{{ revokeError }}</v-alert>
+          <v-progress-linear v-if="loading" indeterminate aria-label="Loading active keys" />
+          <v-simple-table v-if="keys.length" dense class="agent-keys-table">
+            <thead>
+              <tr><th>Label</th><th>Expires (local time)</th><th>Connections</th><th>Actions</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="key in keys" :key="key.key_id">
+                <td class="text-break">{{ key.label || 'Unnamed' }}</td>
+                <td>{{ formatTime(key.expires_at) }}</td>
+                <td>{{ key.active_connections }}</td>
+                <td>
+                  <v-btn
+                    small
+                    text
+                    color="error"
+                    :loading="revoking === key.key_id"
+                    :disabled="busy"
+                    :aria-label="'Revoke ' + (key.label || 'Unnamed key')"
+                    @click="RevokeKey(key.key_id)"
+                  >
+                    Revoke
+                  </v-btn>
+                </td>
+              </tr>
+            </tbody>
+          </v-simple-table>
+          <div v-else-if="!loading && !listError" class="py-3">This room has no active keys.</div>
+        </section>
       </v-card-text>
       <v-card-actions>
         <v-spacer />
@@ -77,14 +167,19 @@
 <script lang="ts">
 import { Vue, Component, Prop } from 'vue-property-decorator'
 import {
+  AgentApprovalRequest,
   AgentKey,
-  IssuedAgentKey,
   agentErrorMessage,
-  createAgentKey,
+  approveAgentRequest,
+  denyAgentRequest,
+  getAgentPrompt,
   listAgentKeys,
+  listAgentRequests,
   revokeAgentKey,
 } from '@/api/agent'
 import { copyPrompt } from '@/utils/clipboard'
+
+const POLL_INTERVAL_MS = 2500
 
 @Component
 export default class AgentAccess extends Vue {
@@ -96,20 +191,33 @@ export default class AgentAccess extends Vue {
     { text: '1 hour', value: 3600 },
     { text: '8 hours', value: 28800 },
   ]
-  public label = ''
+  public promptText = ''
+  public requestUrl = ''
+  public promptLoading = false
+  public promptError = ''
+  public copyStatus: 'idle' | 'copied' | 'manual' = 'idle'
+
+  public requests: AgentApprovalRequest[] = []
+  public requestsLoading = false
+  public requestsError = ''
+  public actionError = ''
+  public actingId = ''
+  public actingType: '' | 'approve' | 'deny' = ''
+
   public keys: AgentKey[] = []
-  public issued: IssuedAgentKey | null = null
-  public creating = false
   public loading = false
   public revoking = ''
-  public createError = ''
   public listError = ''
   public revokeError = ''
-  public copyStatus: 'idle' | 'copied' | 'manual' = 'idle'
-  private listRequest = 0
+
+  private promptSeq = 0
+  private requestsSeq = 0
+  private keysSeq = 0
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private destroyed = false
 
   get busy(): boolean {
-    return this.creating || this.revoking !== ''
+    return this.actingId !== '' || this.revoking !== ''
   }
 
   onDialogInput(open: boolean): void {
@@ -121,45 +229,122 @@ export default class AgentAccess extends Vue {
     return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
   }
 
-  async LoadKeys(): Promise<void> {
-    const request = ++this.listRequest
-    this.loading = true
-    this.listError = ''
+  async LoadPrompt(): Promise<void> {
+    const seq = ++this.promptSeq
+    this.promptLoading = true
+    this.promptError = ''
     try {
-      const keys = await listAgentKeys(this.roomName)
-      if (request === this.listRequest) this.keys = keys
+      const data = await getAgentPrompt(this.roomName)
+      if (!this.destroyed && seq === this.promptSeq) {
+        this.promptText = data.prompt
+        this.requestUrl = data.request_url
+      }
     } catch (error) {
-      if (request === this.listRequest) this.listError = 'Could not load keys: ' + agentErrorMessage(error)
+      if (!this.destroyed && seq === this.promptSeq) {
+        this.promptError = 'Could not load Agent instructions: ' + agentErrorMessage(error)
+      }
     } finally {
-      if (request === this.listRequest) this.loading = false
-    }
-  }
-
-  async CreateKey(): Promise<void> {
-    if (this.busy) return
-    this.creating = true
-    this.createError = ''
-    try {
-      this.issued = await createAgentKey(this.roomName, this.ttlSeconds, this.label)
-      this.copyStatus = 'idle'
-      await this.$nextTick()
-      // Copy feedback is inline; neither clipboard permission nor a modal can block key actions.
-      void this.CopyPrompt()
-      void this.LoadKeys()
-    } catch (error) {
-      this.createError = 'Could not create key: ' + agentErrorMessage(error)
-    } finally {
-      this.creating = false
+      if (!this.destroyed && seq === this.promptSeq) {
+        this.promptLoading = false
+      }
     }
   }
 
   async CopyPrompt(): Promise<void> {
-    const issued = this.issued
+    const current = this.promptText
     const textarea = this.$refs.prompt as HTMLTextAreaElement | undefined
-    if (!issued || !textarea) return
+    if (!current || !textarea) return
     this.copyStatus = 'idle'
     const copied = await copyPrompt(textarea)
-    if (this.issued === issued) this.copyStatus = copied ? 'copied' : 'manual'
+    if (!this.destroyed && this.promptText === current) {
+      this.copyStatus = copied ? 'copied' : 'manual'
+    }
+  }
+
+  async LoadRequests(silent = false): Promise<void> {
+    const seq = ++this.requestsSeq
+    if (!silent) {
+      this.requestsLoading = true
+      this.requestsError = ''
+    }
+    try {
+      const items = await listAgentRequests(this.roomName)
+      if (!this.destroyed && seq === this.requestsSeq) {
+        this.requests = items
+        this.requestsError = ''
+      }
+    } catch (error) {
+      if (!this.destroyed && seq === this.requestsSeq) {
+        this.requestsError = 'Could not load approval requests: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed && seq === this.requestsSeq && !silent) {
+        this.requestsLoading = false
+      }
+    }
+  }
+
+  async ApproveRequest(requestId: string): Promise<void> {
+    if (this.busy) return
+    this.actingId = requestId
+    this.actingType = 'approve'
+    this.actionError = ''
+    try {
+      await approveAgentRequest(this.roomName, requestId, { ttl_seconds: this.ttlSeconds })
+      if (!this.destroyed) {
+        this.requests = this.requests.filter(req => req.request_id !== requestId)
+        void this.LoadRequests(true)
+        void this.LoadKeys()
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.actionError = 'Could not approve request: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed) {
+        this.actingId = ''
+        this.actingType = ''
+      }
+    }
+  }
+
+  async DenyRequest(requestId: string): Promise<void> {
+    if (this.busy) return
+    this.actingId = requestId
+    this.actingType = 'deny'
+    this.actionError = ''
+    try {
+      await denyAgentRequest(this.roomName, requestId)
+      if (!this.destroyed) {
+        this.requests = this.requests.filter(req => req.request_id !== requestId)
+        void this.LoadRequests(true)
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.actionError = 'Could not deny request: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed) {
+        this.actingId = ''
+        this.actingType = ''
+      }
+    }
+  }
+
+  async LoadKeys(): Promise<void> {
+    const seq = ++this.keysSeq
+    this.loading = true
+    this.listError = ''
+    try {
+      const keys = await listAgentKeys(this.roomName)
+      if (!this.destroyed && seq === this.keysSeq) this.keys = keys
+    } catch (error) {
+      if (!this.destroyed && seq === this.keysSeq) {
+        this.listError = 'Could not load keys: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed && seq === this.keysSeq) this.loading = false
+    }
   }
 
   async RevokeKey(keyId: string): Promise<void> {
@@ -169,27 +354,40 @@ export default class AgentAccess extends Vue {
     try {
       await revokeAgentKey(this.roomName, keyId)
       // DELETE completes only after the backend has closed this key's sessions.
-      this.keys = this.keys.filter(key => key.key_id !== keyId)
-      if (this.issued && this.issued.key_id === keyId) {
-        this.issued = null
-        this.copyStatus = 'idle'
+      if (!this.destroyed) {
+        this.keys = this.keys.filter(key => key.key_id !== keyId)
+        void this.LoadKeys()
       }
-      void this.LoadKeys()
     } catch (error) {
-      this.revokeError = 'Could not revoke key: ' + agentErrorMessage(error)
+      if (!this.destroyed) {
+        this.revokeError = 'Could not revoke key: ' + agentErrorMessage(error)
+      }
     } finally {
-      this.revoking = ''
+      if (!this.destroyed) this.revoking = ''
     }
   }
 
   mounted(): void {
+    void this.LoadPrompt()
+    void this.LoadRequests(false)
     void this.LoadKeys()
+    this.pollTimer = setInterval(() => {
+      if (!this.destroyed) void this.LoadRequests(true)
+    }, POLL_INTERVAL_MS)
+  }
+
+  beforeDestroy(): void {
+    this.destroyed = true
+    if (this.pollTimer !== null) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
   }
 }
 </script>
 
 <style scoped>
-.create-key-btn {
+.copy-prompt-btn {
   max-width: 100%;
   height: auto !important;
   min-height: 36px;
@@ -197,7 +395,7 @@ export default class AgentAccess extends Vue {
   padding-bottom: 8px !important;
   white-space: normal;
 }
-.create-key-btn ::v-deep .v-btn__content {
+.copy-prompt-btn ::v-deep .v-btn__content {
   flex: 1 1 auto;
   white-space: normal;
   line-height: 1.3;
@@ -207,13 +405,75 @@ export default class AgentAccess extends Vue {
   display: block;
   width: 100%;
   padding: 12px;
-  border: 1px solid currentColor;
+  border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 4px;
   color: inherit;
+  background: rgba(255, 255, 255, 0.04);
   font-family: monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
   resize: vertical;
 }
+.approval-ttl-select {
+  max-width: 240px;
+}
+.pending-request-card {
+  border-color: rgba(255, 193, 7, 0.35) !important;
+  background: rgba(255, 193, 7, 0.05) !important;
+}
+.pending-request-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.pending-request-info {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.pending-request-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.user-code-badge {
+  display: inline-block;
+  flex-shrink: 0;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 193, 7, 0.55);
+  background: rgba(255, 193, 7, 0.14);
+  color: #ffd54f;
+  font-family: monospace;
+  font-size: 1.05rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+}
+.pending-request-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
 @media (max-width: 599px) {
+  .approval-ttl-select {
+    max-width: 100%;
+  }
+  .pending-request-main {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .pending-request-info {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .pending-request-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
   .agent-keys-table ::v-deep th,
   .agent-keys-table ::v-deep td {
     padding: 6px 8px !important;

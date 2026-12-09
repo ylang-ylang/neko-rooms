@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +29,7 @@ type roomLookup interface {
 type Manager struct {
 	rooms     roomLookup
 	registry  *registry
+	approvals *approvalStore
 	publicURL *url.URL
 	transport *http.Transport
 	dialer    websocket.Dialer
@@ -47,6 +50,7 @@ func New(rooms roomLookup, publicURL string) (*Manager, error) {
 	return &Manager{
 		rooms:     rooms,
 		registry:  newRegistry(),
+		approvals: newApprovalStore(),
 		publicURL: base,
 		transport: &http.Transport{
 			DialContext:           dial,
@@ -59,41 +63,95 @@ func New(rooms roomLookup, publicURL string) (*Manager, error) {
 
 // Mount is called only from the existing, admin-protected API mount.
 func (m *Manager) Mount(r chi.Router) {
-	r.Route("/agent/rooms/{roomName}/keys", func(r chi.Router) {
-		r.Post("/", m.issueKey)
-		r.Get("/", m.listKeys)
-		r.Delete("/{keyID}", m.revokeKey)
+	r.Route("/agent/rooms/{roomName}", func(r chi.Router) {
+		r.Get("/prompt", m.getPrompt)
+		r.Route("/requests", func(r chi.Router) {
+			r.Get("/", m.listRequests)
+			r.Post("/{requestID}/approve", m.approveRequest)
+			r.Post("/{requestID}/deny", m.denyRequest)
+		})
+		r.Route("/keys", func(r chi.Router) {
+			r.Get("/", m.listKeys)
+			r.Delete("/{keyID}", m.revokeKey)
+		})
 	})
 }
 
 func (m *Manager) Shutdown() {
+	m.approvals.shutdown()
 	m.registry.shutdown()
 	m.transport.CloseIdleConnections()
 }
 
-func (m *Manager) issueKey(w http.ResponseWriter, r *http.Request) {
-	var request *struct {
-		TTLSeconds json.RawMessage `json:"ttl_seconds"`
-		Label      string          `json:"label"`
-	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	if err := decoder.Decode(&request); err != nil || request == nil {
-		http.Error(w, "expected a JSON object with optional ttl_seconds and label", http.StatusBadRequest)
+func (m *Manager) getPrompt(w http.ResponseWriter, r *http.Request) {
+	room := chi.URLParam(r, "roomName")
+	if _, ok := m.lookupRoom(w, r, room); !ok {
 		return
 	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		http.Error(w, "expected a single JSON object", http.StatusBadRequest)
+	base, err := m.roomURL(r, room)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	requestURL := base.String() + "agent/requests"
+	writeJSON(w, http.StatusOK, struct {
+		RoomName   string `json:"room_name"`
+		RequestURL string `json:"request_url"`
+		Prompt     string `json:"prompt"`
+	}{
+		RoomName:   room,
+		RequestURL: requestURL,
+		Prompt:     shortDevicePrompt(room, requestURL),
+	})
+}
+
+func (m *Manager) listRequests(w http.ResponseWriter, r *http.Request) {
+	room := chi.URLParam(r, "roomName")
+	if _, ok := m.lookupRoom(w, r, room); !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Requests []PendingRequestMetadata `json:"requests"`
+	}{Requests: m.approvals.listPending(room)})
+}
+
+func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "unable to read request body", http.StatusBadRequest)
 		return
 	}
 	ttl := int64(defaultTTLSeconds)
-	if request.TTLSeconds != nil {
-		var seconds int64
-		if err := json.Unmarshal(request.TTLSeconds, &seconds); err != nil || seconds <= 0 || seconds > maxTTLSeconds {
-			http.Error(w, "ttl_seconds must be an integer between 1 and 86400", http.StatusBadRequest)
+	label := ""
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var request *struct {
+			TTLSeconds json.RawMessage `json:"ttl_seconds"`
+			Label      string          `json:"label"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		if err := decoder.Decode(&request); err != nil || request == nil {
+			http.Error(w, "expected a JSON object with optional ttl_seconds and label", http.StatusBadRequest)
 			return
 		}
-		ttl = seconds
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			http.Error(w, "expected a single JSON object", http.StatusBadRequest)
+			return
+		}
+		if request.TTLSeconds != nil {
+			var seconds int64
+			if err := json.Unmarshal(request.TTLSeconds, &seconds); err != nil || seconds <= 0 || seconds > maxTTLSeconds {
+				http.Error(w, "ttl_seconds must be an integer between 1 and 86400", http.StatusBadRequest)
+				return
+			}
+			ttl = seconds
+		}
+		label = request.Label
 	}
 	room := chi.URLParam(r, "roomName")
 	if _, ok := m.lookupRoom(w, r, room); !ok {
@@ -104,24 +162,187 @@ func (m *Manager) issueKey(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	metadata, token, err := m.registry.issue(room, request.Label, ttl)
+	metadata, err := m.approvals.approve(room, chi.URLParam(r, "requestID"), label, ttl, base.String(), m.registry)
 	if err != nil {
-		http.Error(w, "unable to issue temporary key", http.StatusServiceUnavailable)
+		switch {
+		case errors.Is(err, errRequestNotFound):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, errRequestExpired):
+			http.Error(w, err.Error(), http.StatusGone)
+		case errors.Is(err, errRequestNotActive):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, "unable to issue temporary key", http.StatusServiceUnavailable)
+		}
 		return
 	}
+	writeJSON(w, http.StatusOK, metadata)
+}
+
+func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
+	room := chi.URLParam(r, "roomName")
+	if _, ok := m.lookupRoom(w, r, room); !ok {
+		return
+	}
+	err := m.approvals.deny(room, chi.URLParam(r, "requestID"))
+	if err != nil {
+		switch {
+		case errors.Is(err, errRequestNotFound):
+			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, errRequestExpired):
+			http.Error(w, err.Error(), http.StatusGone)
+		case errors.Is(err, errRequestNotActive):
+			http.Error(w, err.Error(), http.StatusConflict)
+		default:
+			http.Error(w, "unable to deny approval request", http.StatusServiceUnavailable)
+		}
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "creating an approval request requires POST", http.StatusMethodNotAllowed)
+		return
+	}
+	room := chi.URLParam(r, "roomName")
+	if !isValidRoomName(room) {
+		http.Error(w, "invalid room name", http.StatusBadRequest)
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "unable to read request body", http.StatusBadRequest)
+		return
+	}
+	label := ""
+	if len(bytes.TrimSpace(raw)) > 0 {
+		var payload *struct {
+			Label string `json:"label"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		if err := decoder.Decode(&payload); err != nil || payload == nil {
+			http.Error(w, "expected a JSON object with optional label", http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			http.Error(w, "expected a single JSON object", http.StatusBadRequest)
+			return
+		}
+		label = payload.Label
+	}
+	base, err := m.roomURL(r, room)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	meta, pollToken, retryAfter, err := m.approvals.create(room, label)
+	if err != nil {
+		if errors.Is(err, errTooManyRequests) {
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
+		http.Error(w, "unable to create approval request", http.StatusServiceUnavailable)
+		return
+	}
+	pollURL := base.String() + "agent/requests/" + meta.RequestID
 	writeJSON(w, http.StatusCreated, struct {
-		KeyID     string    `json:"key_id"`
-		Key       string    `json:"key"`
-		RoomName  string    `json:"room_name"`
-		CreatedAt time.Time `json:"created_at"`
-		ExpiresAt time.Time `json:"expires_at"`
-		CDPURL    string    `json:"cdp_url"`
-		Prompt    string    `json:"prompt"`
+		RequestID           string    `json:"request_id"`
+		UserCode            string    `json:"user_code"`
+		PollToken           string    `json:"poll_token"`
+		PollURL             string    `json:"poll_url"`
+		PollIntervalSeconds int       `json:"poll_interval_seconds"`
+		ExpiresAt           time.Time `json:"expires_at"`
+		Instructions        string    `json:"instructions"`
 	}{
-		KeyID: metadata.KeyID, Key: token, RoomName: room,
-		CreatedAt: metadata.CreatedAt, ExpiresAt: metadata.ExpiresAt,
-		CDPURL: base.String(), Prompt: agentPrompt(base.String(), token, metadata.ExpiresAt),
+		RequestID:           meta.RequestID,
+		UserCode:            meta.UserCode,
+		PollToken:           pollToken,
+		PollURL:             pollURL,
+		PollIntervalSeconds: pollIntervalSeconds,
+		ExpiresAt:           meta.ExpiresAt,
+		Instructions:        requestPollingInstructions(room, meta.UserCode, pollURL, pollToken),
 	})
+}
+
+func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requestID string) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "polling an approval request requires GET", http.StatusMethodNotAllowed)
+		return
+	}
+	pollToken, ok := extractBearerToken(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	room := chi.URLParam(r, "roomName")
+	res, err := m.approvals.poll(room, requestID, pollToken, m.registry)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	switch res.status {
+	case requestStatusPending:
+		writeJSON(w, http.StatusOK, struct {
+			Status              requestStatus `json:"status"`
+			RequestID           string        `json:"request_id"`
+			UserCode            string        `json:"user_code"`
+			ExpiresAt           time.Time     `json:"expires_at"`
+			PollIntervalSeconds int           `json:"poll_interval_seconds"`
+		}{
+			Status:              res.status,
+			RequestID:           res.requestID,
+			UserCode:            res.userCode,
+			ExpiresAt:           res.expiresAt,
+			PollIntervalSeconds: pollIntervalSeconds,
+		})
+	case requestStatusDenied:
+		writeJSON(w, http.StatusOK, struct {
+			Status    requestStatus `json:"status"`
+			RequestID string        `json:"request_id"`
+		}{
+			Status:    res.status,
+			RequestID: res.requestID,
+		})
+	case requestStatusApproved:
+		writeJSON(w, http.StatusOK, struct {
+			Status       requestStatus `json:"status"`
+			RequestID    string        `json:"request_id"`
+			RoomName     string        `json:"room_name"`
+			CDPURL       string        `json:"cdp_url"`
+			Token        string        `json:"token"`
+			ExpiresAt    time.Time     `json:"expires_at"`
+			Instructions string        `json:"instructions"`
+		}{
+			Status:       res.status,
+			RequestID:    res.requestID,
+			RoomName:     res.roomName,
+			CDPURL:       res.cdpURL,
+			Token:        res.token,
+			ExpiresAt:    res.expiresAt,
+			Instructions: res.instructions,
+		})
+	default:
+		writeJSON(w, http.StatusGone, struct {
+			Status    requestStatus `json:"status"`
+			RequestID string        `json:"request_id"`
+		}{
+			Status:    res.status,
+			RequestID: res.requestID,
+		})
+	}
 }
 
 func (m *Manager) listKeys(w http.ResponseWriter, r *http.Request) {
@@ -136,10 +357,12 @@ func (m *Manager) listKeys(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) revokeKey(w http.ResponseWriter, r *http.Request) {
 	// A deleted/recreated container must not prevent revocation of its keys.
-	if !m.registry.revoke(chi.URLParam(r, "roomName"), chi.URLParam(r, "keyID")) {
+	keyID := chi.URLParam(r, "keyID")
+	if !m.registry.revoke(chi.URLParam(r, "roomName"), keyID) {
 		http.Error(w, "temporary key not found in this room", http.StatusNotFound)
 		return
 	}
+	m.approvals.wipePickupForKey(keyID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -230,6 +453,7 @@ HTTP discovery (including /json/version and /json/list) and the WebSocket handsh
 Reuse only the existing default context and existing pages. Do not launch, call newContext / new_context, or create another browser or isolated context. First list the current tabs and report them, then wait for my task. Do not act independently.
 When I say "pause", stop and reply "paused". Wait until I explicitly say "resume", reply "resuming", then continue. Never resume without that instruction.
 Never send raw CDP Browser.close or close the shared context or pages. Do not use cleanup that closes the shared browser. When finished, stop and wait for me to revoke the temporary key.
+NEVER echo, print, or paste the Bearer token or poll_token into chat messages or logs.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
 		cdpURL, token, expires.UTC().Format(time.RFC3339Nano),
 		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token)

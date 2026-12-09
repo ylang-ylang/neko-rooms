@@ -185,11 +185,12 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		logger.Info().Msgf("with metrics endpoint")
 	}
 
-	// Reserve only CDP endpoints: existing room UI/signaling may also live
-	// under /rooms/. Keep the full wildcard for the Agent's upstream path.
+	// Reserve only CDP and Device Approval endpoints: existing room UI/signaling
+	// may also live under /rooms/. Keep the full wildcard for the Agent handler.
 	router.HandleFunc("/rooms/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
 		rest := chi.URLParam(r, "*")
-		if rest == "json" || strings.HasPrefix(rest, "json/") || strings.HasPrefix(rest, "devtools/") {
+		if rest == "json" || strings.HasPrefix(rest, "json/") || strings.HasPrefix(rest, "devtools/") ||
+			rest == "agent/requests" || strings.HasPrefix(rest, "agent/requests/") {
 			agentHandler.ServeHTTP(w, r)
 			return
 		}

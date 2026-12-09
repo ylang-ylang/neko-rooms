@@ -24,7 +24,7 @@ function load(file, mocks = {}, globals = {}) {
   const exports = {}
   const localRequire = createRequire(filename)
   runInNewContext(output, {
-    exports, Error, console,
+    exports, Error, console, setInterval, clearInterval,
     require: name => Object.prototype.hasOwnProperty.call(mocks, name) ? mocks[name] : localRequire(name),
     ...globals,
   }, { filename })
@@ -49,18 +49,29 @@ function textarea(value = 'canonical\nprompt') {
   }
 }
 
-const issued = {
-  key_id: 'issued-id', key: 'ephemeral-test-value', room_name: 'stable-room',
-  created_at: '2026-01-01T00:00:00Z', expires_at: '2026-01-01T01:00:00Z',
-  cdp_url: 'returned-by-backend', prompt: 'Backend canonical text\n原样交接，不生成前端模板。',
+const promptResponse = {
+  room_name: 'stable-room',
+  request_url: 'http://manager.test/rooms/stable-room/agent/requests',
+  prompt: 'Connect to my Neko browser room "stable-room" (no key in chat):\n1. Run: curl -sS -X POST http://manager.test/rooms/stable-room/agent/requests -H \'Content-Type: application/json\' -d \'{"label":"<your-name>"}\'\n2. Send me ONLY the user_code to approve in Neko (never share poll_token or bearer token), then follow the returned instructions.',
+}
+const pendingRequest = {
+  request_id: 'req-1234',
+  user_code: 'K7M9-P2QX',
+  room_name: 'stable-room',
+  label: 'claude-code',
+  created_at: '2026-01-01T00:00:00Z',
+  expires_at: '2026-01-01T00:03:00Z',
 }
 const metadata = {
-  key_id: issued.key_id, room_name: issued.room_name, label: 'test label',
-  created_at: issued.created_at, expires_at: issued.expires_at, active_connections: 2,
+  key_id: 'key-5678', room_name: 'stable-room', label: 'claude-code',
+  created_at: '2026-01-01T00:00:10Z', expires_at: '2026-01-01T01:00:10Z', active_connections: 2,
 }
-function dialog(overrides = {}, copy = async () => true) {
+function dialog(overrides = {}, copy = async () => true, timers = {}) {
   const service = {
-    createAgentKey: async () => ({ ...issued }),
+    getAgentPrompt: async () => ({ ...promptResponse }),
+    listAgentRequests: async () => [],
+    approveAgentRequest: async () => ({ ...metadata }),
+    denyAgentRequest: async () => undefined,
     listAgentKeys: async () => [],
     revokeAgentKey: async () => undefined,
     agentErrorMessage: error => error.message,
@@ -68,14 +79,13 @@ function dialog(overrides = {}, copy = async () => true) {
   }
   const Component = load('src/components/AgentAccess.vue', {
     '@/api/agent': service, '@/utils/clipboard': { copyPrompt: copy },
-  }).default
+  }, timers).default
   const instance = new Component({ propsData: { roomName: 'stable-room' } })
-  instance.$refs.prompt = textarea()
-  instance.$nextTick = async () => { instance.$refs.prompt.value = instance.issued.prompt }
+  instance.$refs.prompt = textarea(promptResponse.prompt)
   return instance
 }
 
-test('API uses management pathname, encoded stable names, exact payloads and no global auth', async () => {
+test('API uses management pathname, encoded stable names, Device Approval routes and no legacy createAgentKey', async () => {
   for (const pathname of ['/manage/', '/prefix/manage///', '/']) {
     const calls = []
     const defaults = { headers: { sentinel: 'unchanged' } }
@@ -85,7 +95,13 @@ test('API uses management pathname, encoded stable names, exact payloads and no 
         assert.deepEqual(plain(options), { timeout: 15000 })
         return Object.fromEntries(['get', 'post', 'delete'].map(method => [method, async (...args) => {
           calls.push([method, ...args])
-          return { data: method === 'post' ? issued : { keys: [metadata] } }
+          const url = args[0]
+          if (method === 'get' && url.endsWith('/prompt')) return { data: promptResponse }
+          if (method === 'get' && url.endsWith('/requests')) return { data: { requests: [pendingRequest] } }
+          if (method === 'post' && url.endsWith('/approve')) return { data: metadata }
+          if (method === 'post' && url.endsWith('/deny')) return { data: undefined }
+          if (method === 'get' && url.endsWith('/keys')) return { data: { keys: [metadata] } }
+          return { data: undefined }
         }]))
       },
     }
@@ -95,15 +111,23 @@ test('API uses management pathname, encoded stable names, exact payloads and no 
       installManagerAuthInterceptor: () => { interceptorInstalls++ },
     } })
     assert.equal(interceptorInstalls, 1)
-    assert.equal(await api.createAgentKey('stable /名', 3600, '  label  '), issued)
-    assert.equal(await api.createAgentKey('stable /名', 900, '  '), issued)
+    assert.equal(api.createAgentKey, undefined)
+    assert.deepEqual(await api.getAgentPrompt('stable /名'), promptResponse)
+    assert.deepEqual(await api.listAgentRequests('stable /名'), [pendingRequest])
+    assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 3600, label: '  override  ' }), metadata)
+    assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 900, label: '   ' }), metadata)
+    await api.denyAgentRequest('stable /名', 'req /2')
     assert.deepEqual(await api.listAgentKeys('stable /名'), [metadata])
     await api.revokeAgentKey('stable /名', 'key /id')
-    const url = 'http://manager.test' + pathname.replace(/\/+$/, '') + '/api/agent/rooms/stable%20%2F%E5%90%8D/keys'
+    const base = 'http://manager.test' + pathname.replace(/\/+$/, '') + '/api/agent/rooms/stable%20%2F%E5%90%8D'
     assert.deepEqual(plain(calls), [
-      ['post', url, { ttl_seconds: 3600, label: 'label' }],
-      ['post', url, { ttl_seconds: 900 }],
-      ['get', url], ['delete', url + '/key%20%2Fid'],
+      ['get', base + '/prompt'],
+      ['get', base + '/requests'],
+      ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 3600, label: 'override' }],
+      ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 900 }],
+      ['post', base + '/requests/req%20%2F2/deny'],
+      ['get', base + '/keys'],
+      ['delete', base + '/keys/key%20%2Fid'],
     ])
     assert.deepEqual(defaults, { headers: { sentinel: 'unchanged' } })
   }
@@ -154,79 +178,159 @@ test('denied or absent clipboard reports failure and leaves text selected for ma
   }
 })
 
-test('dialog defaults to 1h, offers valid TTL presets, and uses the returned prompt verbatim', async () => {
-  const calls = []
+test('dialog defaults to 1h, loads short prompt verbatim, copies cleanly, and polls/cleans up interval', async () => {
+  const intervals = []
+  const cleared = []
+  let pollCount = 0
   const copies = []
-  const instance = dialog({ createAgentKey: async (...args) => { calls.push(args); return { ...issued } } },
-    async area => { copies.push(area.value); return true })
+  const instance = dialog({
+    listAgentRequests: async () => { pollCount++; return [{ ...pendingRequest }] },
+  }, async area => { copies.push(area.value); return true }, {
+    setInterval: (fn, ms) => { const id = { fn, ms }; intervals.push(id); return id },
+    clearInterval: id => { cleared.push(id) },
+  })
   assert.equal(instance.ttlSeconds, 3600)
   assert.deepEqual(plain(instance.ttlPresets.map(preset => preset.value)), [900, 3600, 28800])
-  instance.label = 'optional'
-  await instance.CreateKey()
-  assert.deepEqual(calls, [['stable-room', 3600, 'optional']])
-  assert.equal(instance.issued.prompt, issued.prompt)
-  assert.deepEqual(copies, [issued.prompt])
+
+  instance.$mount()
   await settle()
+  assert.equal(instance.promptText, promptResponse.prompt)
+  assert.equal(instance.requestUrl, promptResponse.request_url)
+  assert.equal(instance.requests.length, 1)
+  assert.equal(instance.requests[0].user_code, 'K7M9-P2QX')
+  assert.equal(intervals.length, 1)
+  assert.equal(intervals[0].ms, 2500)
+
+  // Trigger a poll tick
+  intervals[0].fn()
+  await settle()
+  assert.equal(pollCount, 2)
+
+  // Copy short prompt
+  instance.$refs.prompt = textarea(instance.promptText)
+  await instance.CopyPrompt()
+  assert.deepEqual(copies, [promptResponse.prompt])
   assert.equal(instance.copyStatus, 'copied')
-  assert.equal(instance.busy, false)
-  instance.ttlSeconds = 28800
-  await instance.CreateKey()
-  assert.deepEqual(calls[1], ['stable-room', 28800, 'optional'])
+
+  // Destroy clears polling interval
   instance.$destroy()
+  assert.deepEqual(cleared, [intervals[0]])
 })
 
-test('unresolved clipboard permission cannot hold the creation/close actions busy', async () => {
+test('unresolved clipboard permission cannot hold dialog close busy', async () => {
   const permission = deferred()
   const instance = dialog({}, () => permission.promise)
-  await instance.CreateKey()
+  await instance.LoadPrompt()
+  const copyPromise = instance.CopyPrompt()
   assert.equal(instance.busy, false)
-  assert.equal(instance.copyStatus, 'idle')
   let closed = false
   instance.$on('close', () => { closed = true })
   instance.onDialogInput(false)
   assert.equal(closed, true)
   permission.resolve(false)
-  await settle()
+  await copyPromise
   assert.equal(instance.copyStatus, 'manual')
   instance.$destroy()
 })
 
-test('creation and list failures remain visible, preserve the current prompt and release busy state', async () => {
+test('approving a pending request passes ttlSeconds, removes request, and refreshes active keys', async () => {
+  const approveCalls = []
+  let keyLoads = 0
+  let reqLoads = 0
   const instance = dialog({
-    createAgentKey: async () => { throw new Error('create rejected') },
+    approveAgentRequest: async (...args) => { approveCalls.push(args); return { ...metadata } },
+    listAgentKeys: async () => { keyLoads++; return [{ ...metadata }] },
+    listAgentRequests: async () => { reqLoads++; return [] },
+  })
+  instance.requests = [{ ...pendingRequest }]
+  instance.ttlSeconds = 28800
+  await instance.ApproveRequest(pendingRequest.request_id)
+  await settle()
+  assert.deepEqual(plain(approveCalls), [['stable-room', pendingRequest.request_id, { ttl_seconds: 28800 }]])
+  assert.deepEqual(plain(instance.requests), [])
+  assert.equal(reqLoads, 1)
+  assert.equal(keyLoads, 1)
+  assert.equal(instance.keys.length, 1)
+  assert.equal(instance.busy, false)
+  instance.$destroy()
+})
+
+test('denying a pending request removes it and reports errors cleanly on failure', async () => {
+  const denyCalls = []
+  const instance = dialog({
+    denyAgentRequest: async (...args) => { denyCalls.push(args) },
+    listAgentRequests: async () => [],
+  })
+  instance.requests = [{ ...pendingRequest }]
+  await instance.DenyRequest(pendingRequest.request_id)
+  await settle()
+  assert.deepEqual(denyCalls, [['stable-room', pendingRequest.request_id]])
+  assert.deepEqual(plain(instance.requests), [])
+  assert.equal(instance.busy, false)
+
+  const failing = dialog({
+    denyAgentRequest: async () => { throw new Error('deny rejected') },
+  })
+  failing.requests = [{ ...pendingRequest }]
+  await failing.DenyRequest(pendingRequest.request_id)
+  assert.equal(failing.requests.length, 1)
+  assert.match(failing.actionError, /deny rejected/)
+  assert.equal(failing.busy, false)
+  instance.$destroy()
+  failing.$destroy()
+})
+
+test('prompt, requests, and list failures remain visible and release busy state', async () => {
+  const instance = dialog({
+    getAgentPrompt: async () => { throw new Error('prompt rejected') },
+    listAgentRequests: async () => { throw new Error('requests rejected') },
+    approveAgentRequest: async () => { throw new Error('approve rejected') },
     listAgentKeys: async () => { throw new Error('list rejected') },
   })
-  instance.issued = { ...issued }
-  await instance.CreateKey()
+  await instance.LoadPrompt()
+  await instance.LoadRequests(false)
+  await instance.ApproveRequest('req-1234')
   await instance.LoadKeys()
-  assert.match(instance.createError, /create rejected/)
+  assert.match(instance.promptError, /prompt rejected/)
+  assert.match(instance.requestsError, /requests rejected/)
+  assert.match(instance.actionError, /approve rejected/)
   assert.match(instance.listError, /list rejected/)
-  assert.equal(instance.issued.prompt, issued.prompt)
   assert.equal(instance.busy, false)
   assert.equal(instance.loading, false)
   instance.$destroy()
 })
 
-test('a stale list response cannot resurrect keys after a newer refresh', async () => {
-  const first = deferred(), second = deferred()
-  let call = 0
-  const instance = dialog({ listAgentKeys: () => (++call === 1 ? first : second).promise })
-  const older = instance.LoadKeys(), newer = instance.LoadKeys()
-  second.resolve([])
-  await newer
-  first.resolve([metadata])
-  await older
+test('stale list and request poll responses cannot resurrect older state', async () => {
+  const firstKeys = deferred(), secondKeys = deferred()
+  let keyCall = 0
+  const firstReqs = deferred(), secondReqs = deferred()
+  let reqCall = 0
+  const instance = dialog({
+    listAgentKeys: () => (++keyCall === 1 ? firstKeys : secondKeys).promise,
+    listAgentRequests: () => (++reqCall === 1 ? firstReqs : secondReqs).promise,
+  })
+  const olderKeys = instance.LoadKeys(), newerKeys = instance.LoadKeys()
+  secondKeys.resolve([])
+  await newerKeys
+  firstKeys.resolve([metadata])
+  await olderKeys
   assert.deepEqual(plain(instance.keys), [])
   assert.equal(instance.loading, false)
+
+  const olderReqs = instance.LoadRequests(true), newerReqs = instance.LoadRequests(true)
+  secondReqs.resolve([])
+  await newerReqs
+  firstReqs.resolve([pendingRequest])
+  await olderReqs
+  assert.deepEqual(plain(instance.requests), [])
   instance.$destroy()
 })
 
-test('revocation waits for DELETE, then removes metadata and clears a revoked issuance', async () => {
+test('revocation waits for DELETE, then removes metadata', async () => {
   const deletion = deferred()
   const calls = []
   const instance = dialog({ revokeAgentKey: (...args) => { calls.push(args); return deletion.promise } })
   instance.keys = [{ ...metadata }]
-  instance.issued = { ...issued }
   const result = instance.RevokeKey(metadata.key_id)
   assert.equal(instance.keys.length, 1)
   assert.equal(instance.busy, true)
@@ -234,18 +338,15 @@ test('revocation waits for DELETE, then removes metadata and clears a revoked is
   await result
   assert.deepEqual(calls, [['stable-room', metadata.key_id]])
   assert.deepEqual(plain(instance.keys), [])
-  assert.equal(instance.issued, null)
   assert.equal(instance.busy, false)
   instance.$destroy()
 })
 
-test('failed revocation retains the key and prompt and shows its error', async () => {
+test('failed revocation retains the key and shows its error', async () => {
   const instance = dialog({ revokeAgentKey: async () => { throw new Error('revoke rejected') } })
   instance.keys = [{ ...metadata }]
-  instance.issued = { ...issued }
   await instance.RevokeKey(metadata.key_id)
   assert.equal(instance.keys.length, 1)
-  assert.equal(instance.issued.prompt, issued.prompt)
   assert.match(instance.revokeError, /revoke rejected/)
   assert.equal(instance.busy, false)
   instance.$destroy()
@@ -305,7 +406,7 @@ test('ported room defaults keep Profile/Downloads independent across instances a
   second.$destroy()
 })
 
-test('Vue templates compile; Agent action uses room.name and lists no raw keys', () => {
+test('Vue templates compile; Agent dialog uses Device Approval exclusively and lists no raw keys', () => {
   for (const file of ['AgentAccess.vue', 'RoomsList.vue', 'RoomsCreate.vue', 'RoomsQuick.vue', 'Pull.vue', 'RoomInfo.vue']) {
     const source = readFileSync(resolve(root, 'src/components', file), 'utf8')
     const template = compiler.parseComponent(source).template.content
@@ -314,7 +415,12 @@ test('Vue templates compile; Agent action uses room.name and lists no raw keys',
       assert.match(template, /agentRoomName = item\.name/)
       assert.match(template, /AgentAccess v-if="agentRoomName"/)
     } else if (file === 'AgentAccess.vue') {
-      assert.match(template, /readonly rows="8"/)
+      assert.doesNotMatch(template, /Create temporary key/)
+      assert.match(template, /Copy Agent instructions/)
+      assert.match(template, /Pending approvals/)
+      assert.match(template, /req\.user_code/)
+      assert.match(template, /ApproveRequest/)
+      assert.match(template, /DenyRequest/)
       assert.doesNotMatch(template, /\{\{\s*key\.(key|prompt|cdp_url)\s*\}\}/)
       assert.match(template, /Restarting Manager invalidates all temporary keys/)
       assert.match(template, /Automatic copy failed/)

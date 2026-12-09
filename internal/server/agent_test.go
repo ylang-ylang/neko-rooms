@@ -38,7 +38,8 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 			}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusTeapot)
 			}), agentManager)
-			apiPrefix := strings.TrimSuffix(prefix, "/") + "/api/agent/rooms/stable/keys"
+			apiBase := strings.TrimSuffix(prefix, "/") + "/api/agent/rooms/stable"
+			keysAPI := apiBase + "/keys"
 			call := func(method, path, body, auth string) *httptest.ResponseRecorder {
 				r := httptest.NewRequest(method, path, strings.NewReader(body))
 				if auth == "admin" {
@@ -50,40 +51,70 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 				manager.router.ServeHTTP(w, r)
 				return w
 			}
-			for _, method := range []string{"GET", "POST", "DELETE"} {
-				path := apiPrefix
-				if method == "DELETE" {
-					path += "/unknown"
-				}
-				w := call(method, path, `{}`, "")
+			for _, check := range []struct{ method, path string }{
+				{"GET", apiBase + "/prompt"},
+				{"GET", apiBase + "/requests"},
+				{"POST", apiBase + "/requests/unknown/approve"},
+				{"POST", apiBase + "/requests/unknown/deny"},
+				{"GET", keysAPI},
+				{"DELETE", keysAPI + "/unknown"},
+			} {
+				w := call(check.method, check.path, `{}`, "")
 				if w.Code != 401 || !strings.HasPrefix(w.Header().Get("WWW-Authenticate"), "Basic") {
-					t.Fatalf("unprotected management %s: %d", method, w.Code)
+					t.Fatalf("unprotected management %s %s: %d", check.method, check.path, w.Code)
 				}
 			}
-			issued := call("POST", apiPrefix, `{}`, "admin")
-			if issued.Code != 201 {
-				t.Fatalf("native admin could not issue: %d %s", issued.Code, issued.Body.String())
+			// Legacy POST .../keys endpoint is removed (405 Method Not Allowed when authenticated).
+			if w := call("POST", keysAPI, `{}`, "admin"); w.Code != http.StatusMethodNotAllowed {
+				t.Fatalf("legacy POST keys should be removed, got %d", w.Code)
 			}
-			var key struct {
-				Key   string `json:"key"`
-				KeyID string `json:"key_id"`
+			// Public Device Approval initiation does NOT require native admin auth.
+			created := call("POST", "/rooms/stable/agent/requests", `{"label":"agent"}`, "")
+			if created.Code != 201 {
+				t.Fatalf("public agent request failed: %d %s", created.Code, created.Body.String())
 			}
-			if err := json.Unmarshal(issued.Body.Bytes(), &key); err != nil {
+			var pending struct {
+				RequestID string `json:"request_id"`
+				PollToken string `json:"poll_token"`
+			}
+			if err := json.Unmarshal(created.Body.Bytes(), &pending); err != nil {
 				t.Fatal(err)
 			}
-			if w := call("GET", apiPrefix, "", "Bearer "+key.Key); w.Code != 401 {
+			// Owner approves via native admin auth.
+			approved := call("POST", apiBase+"/requests/"+pending.RequestID+"/approve", `{}`, "admin")
+			if approved.Code != 200 {
+				t.Fatalf("native admin could not approve: %d %s", approved.Code, approved.Body.String())
+			}
+			var keyMeta struct {
+				KeyID string `json:"key_id"`
+			}
+			if err := json.Unmarshal(approved.Body.Bytes(), &keyMeta); err != nil {
+				t.Fatal(err)
+			}
+			// Agent polls with poll_token (no native admin auth) to retrieve ephemeral Bearer token.
+			polled := call("GET", "/rooms/stable/agent/requests/"+pending.RequestID, "", "Bearer "+pending.PollToken)
+			if polled.Code != 200 {
+				t.Fatalf("public agent poll failed: %d %s", polled.Code, polled.Body.String())
+			}
+			var pickup struct {
+				Token string `json:"token"`
+			}
+			if err := json.Unmarshal(polled.Body.Bytes(), &pickup); err != nil {
+				t.Fatal(err)
+			}
+			if w := call("GET", keysAPI, "", "Bearer "+pickup.Token); w.Code != 401 {
 				t.Fatal("temporary key bypassed native admin authentication")
 			}
 			if w := call("GET", "/rooms/stable/json/version", "", "admin"); w.Code != 401 || w.Header().Get("WWW-Authenticate") != "Bearer" {
 				t.Fatalf("public CDP used Basic/native auth or fallback: %d", w.Code)
 			}
-			if w := call("GET", "/rooms/other/json/version", "", "Bearer "+key.Key); w.Code != 403 {
+			if w := call("GET", "/rooms/other/json/version", "", "Bearer "+pickup.Token); w.Code != 403 {
 				t.Fatalf("public CDP did not use key's room identity: %d", w.Code)
 			}
 			if w := call("GET", "/legacy-room", "", ""); w.Code != http.StatusTeapot {
 				t.Fatal("original room proxy fallback changed")
 			}
-			if w := call("DELETE", apiPrefix+"/"+key.KeyID, "", "admin"); w.Code != 204 {
+			if w := call("DELETE", keysAPI+"/"+keyMeta.KeyID, "", "admin"); w.Code != 204 {
 				t.Fatalf("native admin could not revoke: %d", w.Code)
 			}
 		})
@@ -156,15 +187,20 @@ func TestPublicCDPDoesNotCallNativeProxyAuthentication(t *testing.T) {
 	manager := New(api.New(rooms, nil, agentManager), &config.Room{}, &config.Server{
 		Admin: config.Admin{PathPrefix: "/manage", ProxyAuth: auth.URL},
 	}, http.NotFoundHandler(), agentManager)
-	for _, path := range []string{"/rooms/stable/json/version", "/rooms/stable/devtools/browser/existing"} {
+	for _, path := range []string{"/rooms/stable/json/version", "/rooms/stable/devtools/browser/existing", "/rooms/stable/agent/requests/missing"} {
 		w := httptest.NewRecorder()
 		manager.router.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 401 || strings.Contains(w.Body.String(), "<html>") {
 			t.Fatalf("agent got native login HTML: %d %s", w.Code, w.Body.String())
 		}
 	}
+	wReq := httptest.NewRecorder()
+	manager.router.ServeHTTP(wReq, httptest.NewRequest("POST", "/rooms/stable/agent/requests", strings.NewReader(`{}`)))
+	if wReq.Code != 201 {
+		t.Fatalf("public agent request failed with proxy auth configured: %d %s", wReq.Code, wReq.Body.String())
+	}
 	if authCalls.Load() != 0 {
-		t.Fatal("public CDP invoked native proxy auth")
+		t.Fatal("public CDP or Device Approval invoked native proxy auth")
 	}
 	w := httptest.NewRecorder()
 	manager.router.ServeHTTP(w, httptest.NewRequest("GET", "/manage/api/agent/rooms/stable/keys", nil))

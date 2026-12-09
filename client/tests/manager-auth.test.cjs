@@ -194,7 +194,8 @@ test('real generated default Axios and handwritten Agent instance share one redi
     assert.equal(h.instances[0].interceptors.response.handlers.length, 1)
     const results = await Promise.allSettled([
       generated.roomsList(), generated.roomClone('stable /名', { name: 'separate-room' }), agent.listAgentKeys('stable /名'),
-      agent.createAgentKey('stable', 3600, ''), agent.revokeAgentKey('stable', 'key /id'),
+      agent.getAgentPrompt('stable'), agent.listAgentRequests('stable'),
+      agent.approveAgentRequest('stable', 'req-1', { ttl_seconds: 3600 }), agent.revokeAgentKey('stable', 'key /id'),
     ])
     for (const result of results) {
       assert.equal(result.status, 'rejected')

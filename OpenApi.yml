@@ -291,6 +291,140 @@ paths:
                 $ref: '#/components/schemas/RoomsConfig'
         '500':
           description: Internal server error
+  /api/agent/rooms/{roomName}/prompt:
+    parameters:
+      - in: path
+        name: roomName
+        required: true
+        description: Stable room name, URL-encoded as a single path segment (not container ID)
+        schema:
+          type: string
+    get:
+      tags:
+        - agent
+      summary: Get the short zero-secret Device Approval prompt for a room
+      operationId: agentPromptGet
+      security:
+        - managerSession: []
+        - managerBasicAuth: []
+      responses:
+        '200':
+          description: Short zero-secret prompt and public request URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentPrompt'
+        '401':
+          description: Management authentication required
+        '404':
+          description: Room not found
+  /api/agent/rooms/{roomName}/requests:
+    parameters:
+      - in: path
+        name: roomName
+        required: true
+        description: Stable room name, URL-encoded as a single path segment (not container ID)
+        schema:
+          type: string
+    get:
+      tags:
+        - agent
+      summary: List pending Agent approval requests for a room, without poll_token
+      operationId: agentRequestsList
+      security:
+        - managerSession: []
+        - managerBasicAuth: []
+      responses:
+        '200':
+          description: Pending approval requests ordered newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgentApprovalRequest'
+        '401':
+          description: Management authentication required
+        '404':
+          description: Room not found
+  /api/agent/rooms/{roomName}/requests/{requestId}/approve:
+    post:
+      tags:
+        - agent
+      summary: Approve a pending Agent request and issue an ephemeral CDP key for one-time pickup
+      operationId: agentRequestApprove
+      security:
+        - managerSession: []
+        - managerBasicAuth: []
+      parameters:
+        - in: path
+          name: roomName
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: requestId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentRequestApprove'
+      responses:
+        '200':
+          description: Approved; returns active key metadata without raw secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentKey'
+        '400':
+          description: Invalid TTL or request
+        '401':
+          description: Management authentication required
+        '404':
+          description: Room or request not found
+        '409':
+          description: Request is no longer pending
+        '410':
+          description: Request has expired
+  /api/agent/rooms/{roomName}/requests/{requestId}/deny:
+    post:
+      tags:
+        - agent
+      summary: Deny a pending Agent approval request
+      operationId: agentRequestDeny
+      security:
+        - managerSession: []
+        - managerBasicAuth: []
+      parameters:
+        - in: path
+          name: roomName
+          required: true
+          schema:
+            type: string
+        - in: path
+          name: requestId
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Request denied
+        '401':
+          description: Management authentication required
+        '404':
+          description: Room or request not found
+        '409':
+          description: Request is no longer pending
+        '410':
+          description: Request has expired
   /api/agent/rooms/{roomName}/keys:
     parameters:
       - in: path
@@ -299,39 +433,6 @@ paths:
         description: Stable room name, URL-encoded as a single path segment (not container ID)
         schema:
           type: string
-    post:
-      tags:
-        - agent
-      summary: Create a temporary Agent key and its canonical handoff prompt
-      description: |
-        Relative to the management UI base, e.g. /manage/api/agent/rooms/{roomName}/keys.
-        The raw key and prompt are returned only at issuance and must not be persisted by the client.
-        Manager restart invalidates all temporary keys. No room or management passwords are included.
-      operationId: agentKeyCreate
-      security:
-        - managerSession: []
-        - managerBasicAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AgentKeyCreate'
-      responses:
-        '201':
-          description: Created
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/IssuedAgentKey'
-        '400':
-          description: Invalid TTL or request
-        '401':
-          description: Management authentication required
-        '404':
-          description: Room not found
-        '500':
-          description: Internal server error
     get:
       tags:
         - agent
@@ -894,9 +995,37 @@ components:
         logout_url:
           type: string
           example: /manage/auth/logout
-    AgentKeyCreate:
+    AgentPrompt:
       type: object
-      required: [ttl_seconds]
+      required: [room_name, request_url, prompt]
+      properties:
+        room_name:
+          type: string
+        request_url:
+          type: string
+        prompt:
+          type: string
+          description: Short zero-secret Device Approval prompt
+    AgentApprovalRequest:
+      type: object
+      required: [request_id, user_code, room_name, label, created_at, expires_at]
+      properties:
+        request_id:
+          type: string
+        user_code:
+          type: string
+        room_name:
+          type: string
+        label:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+    AgentRequestApprove:
+      type: object
       properties:
         ttl_seconds:
           type: integer
@@ -925,28 +1054,6 @@ components:
         active_connections:
           type: integer
           minimum: 0
-    IssuedAgentKey:
-      type: object
-      required: [key_id, key, room_name, created_at, expires_at, cdp_url, prompt]
-      properties:
-        key_id:
-          type: string
-        key:
-          type: string
-          description: Raw temporary key, shown only at issuance
-        room_name:
-          type: string
-        created_at:
-          type: string
-          format: date-time
-        expires_at:
-          type: string
-          format: date-time
-        cdp_url:
-          type: string
-        prompt:
-          type: string
-          description: Canonical handoff text to copy verbatim; clients must not reconstruct it
     RoomsConfig:
       type: object
       properties:

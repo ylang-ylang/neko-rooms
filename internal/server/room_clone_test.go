@@ -49,15 +49,26 @@ func TestRoomCloneRequiresOwnerAndSameOrigin(t *testing.T) {
 			h := &adminHarness{manager: manager, server: server, client: client, prefix: prefix, loginURL: prefix + "/auth/login"}
 			target := prefix + "/api/rooms/aaaaaaaaaaaa/clone"
 			owner := h.login(t, prefix+"/")
-			res, body := h.request(t, "POST", prefix+"/api/agent/rooms/source/keys", `{}`, http.Header{"Origin": {server.URL}}, owner)
+			res, body := h.request(t, "POST", "/rooms/source/agent/requests", `{}`, nil, nil)
 			expectStatus(t, res, http.StatusCreated, body)
+			var pending struct {
+				RequestID string `json:"request_id"`
+				PollToken string `json:"poll_token"`
+			}
+			if err := json.Unmarshal([]byte(body), &pending); err != nil {
+				t.Fatal(err)
+			}
+			res, body = h.request(t, "POST", prefix+"/api/agent/rooms/source/requests/"+pending.RequestID+"/approve", `{}`, http.Header{"Origin": {server.URL}}, owner)
+			expectStatus(t, res, http.StatusOK, body)
+			res, body = h.request(t, "GET", "/rooms/source/agent/requests/"+pending.RequestID, "", http.Header{"Authorization": {"Bearer " + pending.PollToken}}, nil)
+			expectStatus(t, res, http.StatusOK, body)
 			var issued struct {
-				Key string `json:"key"`
+				Token string `json:"token"`
 			}
 			if err := json.Unmarshal([]byte(body), &issued); err != nil {
 				t.Fatal(err)
 			}
-			for _, authorization := range []string{"", "Bearer " + issued.Key, basicHeader(testOwner, testPassword)} {
+			for _, authorization := range []string{"", "Bearer " + issued.Token, basicHeader(testOwner, testPassword)} {
 				res, body := h.request(t, "POST", target, `{"name":"new-room"}`, http.Header{"Origin": {server.URL}, "Authorization": {authorization}}, nil)
 				expectStatus(t, res, http.StatusUnauthorized, body)
 			}

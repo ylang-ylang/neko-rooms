@@ -134,6 +134,42 @@ func (h *adminHarness) login(t *testing.T, next string) *http.Cookie {
 	return nil
 }
 
+func (h *adminHarness) createPendingAgentRequest(t *testing.T) (string, string) {
+	t.Helper()
+	res, body := h.request(t, "POST", "/rooms/stable/agent/requests", `{}`, nil, nil)
+	expectStatus(t, res, http.StatusCreated, body)
+	var pending struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal([]byte(body), &pending); err != nil {
+		t.Fatal(err)
+	}
+	return pending.RequestID, pending.PollToken
+}
+
+func (h *adminHarness) approveAndPickupKey(t *testing.T, headers http.Header, cookie *http.Cookie) (string, string) {
+	t.Helper()
+	reqID, pollToken := h.createPendingAgentRequest(t)
+	res, body := h.request(t, "POST", h.prefix+"/api/agent/rooms/stable/requests/"+reqID+"/approve", `{}`, headers, cookie)
+	expectStatus(t, res, http.StatusOK, body)
+	var approved struct {
+		KeyID string `json:"key_id"`
+	}
+	if err := json.Unmarshal([]byte(body), &approved); err != nil {
+		t.Fatal(err)
+	}
+	res, body = h.request(t, "GET", "/rooms/stable/agent/requests/"+reqID, "", http.Header{"Authorization": {"Bearer " + pollToken}}, nil)
+	expectStatus(t, res, http.StatusOK, body)
+	var pickup struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal([]byte(body), &pickup); err != nil {
+		t.Fatal(err)
+	}
+	return approved.KeyID, pickup.Token
+}
+
 func expectStatus(t *testing.T, res *http.Response, want int, body string) {
 	t.Helper()
 	if res.StatusCode != want {
@@ -400,6 +436,8 @@ func TestFormOriginChecksProtectLoginLogoutAndMutations(t *testing.T) {
 	h := newAdminHarness(t, "/manage", nil, false)
 	cookie := h.login(t, "")
 	parsed, _ := url.Parse(h.server.URL)
+	pendingID, _ := h.createPendingAgentRequest(t)
+	approveURL := h.prefix + "/api/agent/rooms/stable/requests/" + pendingID + "/approve"
 	for _, headers := range []http.Header{
 		nil,
 		{"Origin": {"http://evil.test"}},
@@ -410,7 +448,7 @@ func TestFormOriginChecksProtectLoginLogoutAndMutations(t *testing.T) {
 		{"Referer": {"http://evil.test/manage/"}},
 		{"Origin": {"http://evil.test"}, "Referer": {h.server.URL + "/manage/"}},
 	} {
-		for _, target := range []string{h.loginURL, h.logoutURL, h.apiURL, h.prefix + "/api/rooms", h.prefix + "/api/rooms/aaaaaaaaaaaa/start", h.prefix + "/api/pull"} {
+		for _, target := range []string{h.loginURL, h.logoutURL, approveURL, h.prefix + "/api/rooms", h.prefix + "/api/rooms/aaaaaaaaaaaa/start", h.prefix + "/api/pull"} {
 			headers = headers.Clone()
 			if headers == nil {
 				headers = http.Header{}
@@ -426,17 +464,10 @@ func TestFormOriginChecksProtectLoginLogoutAndMutations(t *testing.T) {
 		t.Fatal("foreign Origin issued an Agent key")
 	}
 	for _, headers := range []http.Header{{"Origin": {h.server.URL}}, {"Referer": {h.server.URL + "/manage/"}}} {
-		res, body = h.request(t, "POST", h.apiURL, `{}`, headers, cookie)
-		expectStatus(t, res, http.StatusCreated, body)
-		var issued struct {
-			KeyID string `json:"key_id"`
-		}
-		if err := json.Unmarshal([]byte(body), &issued); err != nil {
-			t.Fatal(err)
-		}
-		res, body = h.request(t, "DELETE", h.apiURL+"/"+issued.KeyID, "", http.Header{"Origin": {"http://evil.test"}}, cookie)
+		keyID, _ := h.approveAndPickupKey(t, headers, cookie)
+		res, body = h.request(t, "DELETE", h.apiURL+"/"+keyID, "", http.Header{"Origin": {"http://evil.test"}}, cookie)
 		expectStatus(t, res, http.StatusForbidden, body)
-		res, body = h.request(t, "DELETE", h.apiURL+"/"+issued.KeyID, "", headers, cookie)
+		res, body = h.request(t, "DELETE", h.apiURL+"/"+keyID, "", headers, cookie)
 		expectStatus(t, res, http.StatusNoContent, body)
 	}
 	// Browser forms without Origin may use their same-origin Referer.
@@ -472,33 +503,27 @@ func TestFormOwnerSessionAndAgentBearerStaySeparate(t *testing.T) {
 		t.Run(prefix, func(t *testing.T) {
 			h := newAdminHarness(t, prefix, nil, false)
 			cookie := h.login(t, "")
-			res, body := h.request(t, "POST", h.apiURL, `{}`, http.Header{"Origin": {h.server.URL}}, cookie)
-			expectStatus(t, res, http.StatusCreated, body)
-			var issued struct {
-				Key   string `json:"key"`
-				KeyID string `json:"key_id"`
-			}
-			if err := json.Unmarshal([]byte(body), &issued); err != nil {
-				t.Fatal(err)
-			}
-			for _, method := range []string{"GET", "POST", "DELETE"} {
-				target := h.apiURL
-				if method == "DELETE" {
-					target += "/" + issued.KeyID
-				}
-				res, body = h.request(t, method, target, `{}`, http.Header{"Authorization": {"Bearer " + issued.Key}, "Origin": {h.server.URL}}, nil)
+			keyID, token := h.approveAndPickupKey(t, http.Header{"Origin": {h.server.URL}}, cookie)
+			for _, check := range []struct{ method, target string }{
+				{"GET", h.apiURL},
+				{"GET", h.prefix + "/api/agent/rooms/stable/prompt"},
+				{"GET", h.prefix + "/api/agent/rooms/stable/requests"},
+				{"POST", h.prefix + "/api/agent/rooms/stable/requests/unknown/approve"},
+				{"DELETE", h.apiURL + "/" + keyID},
+			} {
+				res, body := h.request(t, check.method, check.target, `{}`, http.Header{"Authorization": {"Bearer " + token}, "Origin": {h.server.URL}}, nil)
 				expectStatus(t, res, http.StatusUnauthorized, body)
 			}
 			for _, target := range []string{"/rooms/stable/json/version", "/rooms/stable/devtools/browser/existing"} {
 				for _, authorization := range []string{"", basicHeader(testOwner, testPassword), "Bearer " + cookie.Value} {
-					res, body = h.request(t, "GET", target, "", http.Header{"Authorization": {authorization}}, cookie)
+					res, body := h.request(t, "GET", target, "", http.Header{"Authorization": {authorization}}, cookie)
 					expectStatus(t, res, http.StatusUnauthorized, body)
 					if res.Header.Get("WWW-Authenticate") != "Bearer" || strings.Contains(body, "<html") {
 						t.Fatal("owner cookie/Basic/session-as-Bearer authenticated Agent CDP")
 					}
 				}
 			}
-			res, body = h.request(t, "GET", "/rooms/other/json/version", "", http.Header{"Authorization": {"Bearer " + issued.Key}}, cookie)
+			res, body := h.request(t, "GET", "/rooms/other/json/version", "", http.Header{"Authorization": {"Bearer " + token}}, cookie)
 			expectStatus(t, res, http.StatusForbidden, body)
 			for _, target := range []string{"/legacy-room/", "/rooms/stable/", "/rooms/stable/ws", "/rooms/stable/json-assets.js"} {
 				res, body = h.request(t, "GET", target, "", http.Header{"Authorization": {basicHeader(testOwner, testPassword)}, "Cookie": {"neko_viewer=preserve-me"}}, cookie)
@@ -529,8 +554,7 @@ func TestExplicitBasicAndNoAuthCompatibility(t *testing.T) {
 					t.Fatal("legacy Basic challenge changed")
 				}
 			}
-			res, body = h.request(t, "POST", h.apiURL, `{}`, http.Header{"Authorization": {basicHeader(testOwner, testPassword)}}, nil)
-			expectStatus(t, res, http.StatusCreated, body)
+			h.approveAndPickupKey(t, http.Header{"Authorization": {basicHeader(testOwner, testPassword)}}, nil)
 			res, body = h.request(t, "GET", h.prefix+"/auth/status", "", nil, nil)
 			expectStatus(t, res, http.StatusOK, body)
 			want := "basic"
@@ -586,8 +610,7 @@ func TestProxyAuthenticationCompatibilityAndPublicStatus(t *testing.T) {
 		t.Fatal("native proxy redirect was not preserved")
 	}
 	cookie := &http.Cookie{Name: "native_proxy", Value: "valid"}
-	res, body = h.request(t, "POST", h.apiURL, `{}`, nil, cookie)
-	expectStatus(t, res, http.StatusCreated, body)
+	h.approveAndPickupKey(t, nil, cookie)
 	res, body = h.request(t, "GET", h.prefix+"/auth/status", "", nil, cookie)
 	expectStatus(t, res, http.StatusOK, body)
 	if !strings.Contains(body, `"authenticated":true`) {

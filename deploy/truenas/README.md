@@ -63,7 +63,7 @@ bash deploy/truenas/publish-to-tn.sh \
 
 These are NAS paths. The updater pins release images, pre-pulls, validates and issues **one** official `app.update` (and preserves existing legacy default definitions only when the approved manifest retains them). It compares external IDs/start/init/Chromium PIDs/mounts and auth/config/data-root metadata. Errors stop without hidden rollback. `TN_SSH_CONTROL_PATH` reuses an existing persistent SSH transport. The networkless `room-image` service runs only `/bin/true` and exits0; it is an image-delivery prerequisite, not a crashed browser.
 
-Manager restart invalidates RAM Owner sessions and Agent keys: sign in and issue keys again. HTTP and HTTPS Owner cookies use distinct names so an old Secure cookie cannot block explicit HTTP login. Native room passwords remain separate from Owner credentials and Agent Bearer keys. Do not call `Browser.close` on a shared room browser.
+Manager restart invalidates RAM Owner sessions, pending Agent approval requests, and active Agent keys: sign in and re-approve Agent access. HTTP and HTTPS Owner cookies use distinct names so an old Secure cookie cannot block explicit HTTP login. Native room passwords remain separate from Owner credentials and Agent Bearer keys. Do not call `Browser.close` on a shared room browser.
 
 ## Optional TLS mode
 

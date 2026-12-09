@@ -68,11 +68,24 @@ class CDP {
   }
 }
 async function browser(room) {
-  const key = await api('POST', '/agent/rooms/' + room.name + '/keys', { ttl_seconds: 900 }, 201)
-  const response = await fetch(key.cdp_url + 'json/version', { headers: { Authorization: 'Bearer ' + key.key } })
+  const origin = new URL(base).origin
+  const reqRes = await fetch(origin + '/rooms/' + encodeURIComponent(room.name) + '/agent/requests', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ label: 'profile-canary' }),
+    signal: AbortSignal.timeout(30000),
+  })
+  assert.equal(reqRes.status, 201, 'Agent approval request failed')
+  const pending = await reqRes.json()
+  await api('POST', '/agent/rooms/' + encodeURIComponent(room.name) + '/requests/' + encodeURIComponent(pending.request_id) + '/approve', { ttl_seconds: 900 }, 200)
+  const pollRes = await fetch(pending.poll_url, {
+    headers: { Authorization: 'Bearer ' + pending.poll_token }, signal: AbortSignal.timeout(30000),
+  })
+  assert.equal(pollRes.status, 200, 'Agent approval pickup failed')
+  const key = await pollRes.json()
+  assert.equal(key.status, 'approved', 'Agent approval was not approved')
+  const response = await fetch(key.cdp_url + 'json/version', { headers: { Authorization: 'Bearer ' + key.token } })
   assert.equal(response.status, 200, 'Owned browser discovery unavailable')
   const version = await response.json()
-  const socket = new WebSocket(version.webSocketDebuggerUrl, { headers: { Authorization: 'Bearer ' + key.key } })
+  const socket = new WebSocket(version.webSocketDebuggerUrl, { headers: { Authorization: 'Bearer ' + key.token } })
   await new Promise((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
   sockets.add(socket)
   const cdp = new CDP(socket)

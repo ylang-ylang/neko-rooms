@@ -162,6 +162,23 @@ func (r *registry) revoke(room, keyID string) bool {
 	return true
 }
 
+func (r *registry) hasKey(keyID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
+	record := r.byID[keyID]
+	if record == nil {
+		return false
+	}
+	if !time.Now().Before(record.metadata.ExpiresAt) {
+		r.invalidateLocked(record)
+		return false
+	}
+	return true
+}
+
 // Closing uses net.Conn.Close, not a WebSocket closing handshake: it cannot
 // wait for an agent to cooperate. Keep the lock until both sockets are closed,
 // so a concurrent DELETE/shutdown cannot return ahead of an earlier closer.

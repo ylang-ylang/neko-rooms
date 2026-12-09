@@ -184,20 +184,43 @@ func (h *harness) request(t *testing.T, method, path, body, token string, status
 
 func (h *harness) issue(t *testing.T, room, body string) issuedKey {
 	t.Helper()
-	data := h.request(t, "POST", "/manage/api/agent/rooms/"+room+"/keys", body, "", 201)
-	var response struct {
-		KeyID     string    `json:"key_id"`
-		Key       string    `json:"key"`
-		RoomName  string    `json:"room_name"`
-		CDPURL    string    `json:"cdp_url"`
-		Prompt    string    `json:"prompt"`
-		CreatedAt time.Time `json:"created_at"`
-		ExpiresAt time.Time `json:"expires_at"`
+	created := h.request(t, "POST", "/rooms/"+room+"/agent/requests", `{}`, "", 201)
+	var pending struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
 	}
-	if err := json.Unmarshal(data, &response); err != nil {
+	if err := json.Unmarshal(created, &pending); err != nil {
 		t.Fatal(err)
 	}
-	return issuedKey{response.KeyID, response.Key, response.RoomName, response.CDPURL, response.Prompt, response.CreatedAt, response.ExpiresAt}
+	approved := h.request(t, "POST", "/manage/api/agent/rooms/"+room+"/requests/"+pending.RequestID+"/approve", body, "", 200)
+	var meta KeyMetadata
+	if err := json.Unmarshal(approved, &meta); err != nil {
+		t.Fatal(err)
+	}
+	polled := h.request(t, "GET", "/rooms/"+room+"/agent/requests/"+pending.RequestID, "", pending.PollToken, 200)
+	var pickup struct {
+		Status       string    `json:"status"`
+		RoomName     string    `json:"room_name"`
+		CDPURL       string    `json:"cdp_url"`
+		Token        string    `json:"token"`
+		ExpiresAt    time.Time `json:"expires_at"`
+		Instructions string    `json:"instructions"`
+	}
+	if err := json.Unmarshal(polled, &pickup); err != nil {
+		t.Fatal(err)
+	}
+	if pickup.Status != "approved" {
+		t.Fatalf("expected approved status, got %s", polled)
+	}
+	return issuedKey{
+		KeyID:     meta.KeyID,
+		Key:       pickup.Token,
+		RoomName:  pickup.RoomName,
+		CDPURL:    pickup.CDPURL,
+		Prompt:    pickup.Instructions,
+		CreatedAt: meta.CreatedAt,
+		ExpiresAt: pickup.ExpiresAt,
+	}
 }
 
 func (h *harness) socket(t *testing.T, path, key string) *websocket.Conn {
@@ -380,20 +403,37 @@ func TestAuthorizationAndRoomStatus(t *testing.T) {
 
 func TestInvalidTTLAndIssuance(t *testing.T) {
 	h := newHarness(t, nil)
+	// Legacy direct key creation endpoint is removed.
+	h.request(t, "POST", "/manage/api/agent/rooms/stable/keys", `{}`, "", 405)
+
+	created := h.request(t, "POST", "/rooms/stable/agent/requests", `{}`, "", 201)
+	var pending struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(created, &pending); err != nil {
+		t.Fatal(err)
+	}
+	approvePath := "/manage/api/agent/rooms/stable/requests/" + pending.RequestID + "/approve"
 	for _, ttl := range []string{"0", "-1", "86401", "1.5", `"3600"`, "null", "true", "9223372036854775808"} {
-		h.request(t, "POST", "/manage/api/agent/rooms/stable/keys", `{"ttl_seconds":`+ttl+`}`, "", 400)
+		h.request(t, "POST", approvePath, `{"ttl_seconds":`+ttl+`}`, "", 400)
 	}
-	for _, body := range []string{"", "null", "[]", "{} {}", "{} trailing", `{"label":4}`} {
-		h.request(t, "POST", "/manage/api/agent/rooms/stable/keys", body, "", 400)
+	for _, body := range []string{"null", "[]", "{} {}", "{} trailing", `{"label":4}`} {
+		h.request(t, "POST", approvePath, body, "", 400)
 	}
+	// Empty body is valid and defaults to 3600s.
+	h.request(t, "POST", approvePath, "", "", 200)
+
 	for _, ttl := range []int{1, 86400} {
 		key := h.issue(t, "stable", fmt.Sprintf(`{"ttl_seconds":%d}`, ttl))
 		if key.ExpiresAt.Sub(key.CreatedAt) != time.Duration(ttl)*time.Second {
 			t.Fatalf("incorrect TTL for %d", ttl)
 		}
 	}
-	h.request(t, "POST", "/manage/api/agent/rooms/missing/keys", `{}`, "", 404)
+	h.request(t, "GET", "/manage/api/agent/rooms/missing/prompt", "", "", 404)
+	h.request(t, "GET", "/manage/api/agent/rooms/missing/requests", "", "", 404)
+	h.request(t, "POST", "/manage/api/agent/rooms/missing/requests/unknown/approve", `{}`, "", 404)
 	h.request(t, "GET", "/manage/api/agent/rooms/missing/keys", "", "", 404)
 	h.manager.Shutdown()
-	h.request(t, "POST", "/manage/api/agent/rooms/stable/keys", `{}`, "", 503)
+	h.request(t, "POST", "/rooms/stable/agent/requests", `{}`, "", 503)
+	h.request(t, "POST", approvePath, `{}`, "", 503)
 }

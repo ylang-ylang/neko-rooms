@@ -65,17 +65,27 @@ Owner sessions, legacy CDP Basic credentials and Neko room-viewer passwords are 
 
 ### Give an agent access
 
-Open a room's **Agent** dialog, choose a lifetime (15 minutes, 1 hour, or 8 hours), optionally add a label, and create a key. Copy the returned handoff prompt verbatim; it contains the URL, temporary Bearer key, expiry and instructions to reuse existing tabs. If automatic clipboard access fails, use the visible, selectable prompt or the copy button.
+Agent access uses a zero-secret **Device Approval** flow so temporary keys never appear in chat:
 
-The raw key and prompt are returned **only when created**. Closing the dialog does not revoke the key; reopening shows metadata and connection counts, not the secret. Refresh the list to update counts, and use **Revoke** to end access. The API defaults to 1 hour and accepts `ttl_seconds` from 1 to 86400 (24 hours). Keys are held in memory by hash: expiry or revocation closes existing sockets as well as rejecting new connections, and **restarting the manager invalidates all keys**.
+1. Open a room's **Agent** dialog and copy the short zero-secret instructions (contains only the room's request endpoint, never a key).
+2. Paste those instructions to your Agent. The Agent calls `POST /rooms/{name}/agent/requests` and sends you ONLY its short human-readable `user_code` (keeping its private `poll_token` local).
+3. Verify the `user_code` in the **Pending approval requests** section, choose a lifetime (15 minutes, 1 hour, or 8 hours), and tap **Approve** (or **Deny**).
+4. The Agent's next authenticated poll receives a one-time payload containing the ephemeral Bearer token, `cdp_url`, expiry, and full CDP operating instructions; subsequent polls return `410 Gone`.
+
+Closing the dialog does not revoke approved keys; reopening shows metadata and connection counts, never raw secrets. Refresh the list to update counts, and use **Revoke** to end access immediately. Approval accepts `ttl_seconds` from 1 to 86400 (default 3600). Keys are held in memory by hash: expiry or revocation closes existing sockets as well as rejecting new connections, and **restarting the manager invalidates all pending requests and keys**.
 
 Keys bind to the stable room **name**, not its container ID. Each HTTP discovery request and WebSocket connection resolves that name to the current managed container, so room recreation preserves the key's identity until expiry. Renaming or reusing a name changes which room that name identifies. A stopped, paused or missing room cannot be used for CDP access.
 
 | Route (with `/manage` configured) | Authentication / purpose |
 | --- | --- |
-| `POST /manage/api/agent/rooms/{name}/keys` | Native management auth; JSON `{ "ttl_seconds": 3600, "label": "assistant" }` returns key and canonical prompt |
+| `GET /manage/api/agent/rooms/{name}/prompt` | Native management auth; returns short zero-secret prompt and `request_url` |
+| `GET /manage/api/agent/rooms/{name}/requests` | Native management auth; lists pending approval requests (`user_code`, `label`, expiry; no `poll_token`) |
+| `POST /manage/api/agent/rooms/{name}/requests/{id}/approve` | Native management auth; JSON `{ "ttl_seconds": 3600, "label": "..." }` approves request and issues ephemeral key |
+| `POST /manage/api/agent/rooms/{name}/requests/{id}/deny` | Native management auth; denies a pending approval request |
 | `GET /manage/api/agent/rooms/{name}/keys` | Native management auth; active key metadata and connection counts |
 | `DELETE /manage/api/agent/rooms/{name}/keys/{key_id}` | Native management auth; revoke and close that key's sessions |
+| `POST /rooms/{name}/agent/requests` | Public; Agent initiates Device Approval and receives `request_id`, `user_code`, `poll_token`, `poll_url`, polling instructions |
+| `GET /rooms/{name}/agent/requests/{id}` | Bearer `poll_token` header; polls approval status and performs one-time pickup of ephemeral CDP token + instructions |
 | `GET /rooms/{name}/json/version`, `GET /rooms/{name}/json/list` | Temporary Bearer header; CDP discovery with public debugger URLs |
 | `GET /rooms/{name}/devtools/browser/*`, `GET /rooms/{name}/devtools/page/*` | Temporary Bearer header on the WebSocket upgrade |
 
