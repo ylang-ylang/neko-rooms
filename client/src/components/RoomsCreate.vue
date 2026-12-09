@@ -71,7 +71,7 @@
         </template>
 
         <v-row align="center">
-          <v-col>
+          <v-col cols="12" sm="6">
             <v-text-field
               label="User password"
               v-model="data.user_pass"
@@ -83,7 +83,7 @@
               persistent-hint
             ></v-text-field>
           </v-col>
-          <v-col>
+          <v-col cols="12" sm="6">
             <v-text-field
               label="Admin password"
               v-model="data.admin_pass"
@@ -99,7 +99,7 @@
 
         <!-- if uses mux vs. old logic -->
         <v-row align="center" v-if="usesMux">
-          <v-col class="pt-0">
+          <v-col cols="12" sm="6" class="pt-0">
             <v-checkbox
               v-model="data.control_protection"
               label="Enable control protection"
@@ -108,7 +108,7 @@
             ></v-checkbox>
             <div style="margin-left: 41px;"><i>Users can gain control only if at least one admin is in the room.</i></div>
           </v-col>
-          <v-col class="pt-0">
+          <v-col cols="12" sm="6" class="pt-0">
             <v-checkbox
               v-model="data.implicit_control"
               label="Enable implicit control"
@@ -119,7 +119,7 @@
           </v-col>
         </v-row>
         <v-row align="center" v-else>
-          <v-col class="pt-0">
+          <v-col cols="12" sm="6" class="pt-0">
             <v-text-field
               label="Max connections"
               type="number"
@@ -127,7 +127,7 @@
               v-model="data.max_connections"
             ></v-text-field>
           </v-col>
-          <v-col class="pt-0">
+          <v-col cols="12" sm="6" class="pt-0">
             <v-checkbox
               v-model="data.control_protection"
               label="Enable control protection"
@@ -150,14 +150,14 @@
         </div>
 
         <v-row align="center" v-if="screen">
-          <v-col>
+          <v-col cols="12" sm="6">
             <v-select
               label="Initial screen configuration"
               :items="availableScreens"
               v-model="data.screen"
             ></v-select>
           </v-col>
-          <v-col>
+          <v-col cols="12" sm="6">
             <v-row align="center" no-gutters>
               <v-text-field
                 :disabled="!maxFpsEnabled"
@@ -180,14 +180,14 @@
 
         <template v-if="extended">
           <v-row align="center">
-            <v-col>
+            <v-col cols="12" sm="6">
               <v-select
                 label="Video codec"
                 :items="videoCodecs"
                 v-model="data.video_codec"
               ></v-select>
             </v-col>
-            <v-col>
+            <v-col cols="12" sm="6">
               <v-text-field
                 label="Video bitrate"
                 type="number"
@@ -197,14 +197,14 @@
             </v-col>
           </v-row>
           <v-row align="center">
-            <v-col>
+            <v-col cols="12" sm="6">
               <v-select
                 label="Audio codec"
                 :items="audioCodecs"
                 v-model="data.audio_codec"
               ></v-select>
             </v-col>
-            <v-col>
+            <v-col cols="12" sm="6">
               <v-text-field
                 label="Audio bitrate"
                 type="number"
@@ -267,7 +267,7 @@
             <v-btn @click="addEnv" icon color="green"><v-icon>mdi-plus</v-icon></v-btn>
           </v-row>
           <v-row align="center" v-for="({ key, val }, index) in envList" :key="'env-'+index">
-            <v-col class="py-0">
+            <v-col cols="12" sm class="py-0">
               <v-text-field
                 label="Key"
                 :value="key"
@@ -275,8 +275,8 @@
                 autocomplete="off"
               ></v-text-field>
             </v-col>
-            <div> = </div>
-            <v-col class="py-0">
+            <div class="d-none d-sm-block"> = </div>
+            <v-col cols="10" sm class="py-0">
               <v-text-field
                 label="Value"
                 :value="val"
@@ -284,16 +284,16 @@
                 autocomplete="off"
               ></v-text-field>
             </v-col>
-            <div>
+            <v-col cols="2" sm="auto" class="py-0 text-right">
               <v-btn @click="delEnv(index)" icon color="red"><v-icon>mdi-close</v-icon></v-btn>
-            </div>
+            </v-col>
           </v-row>
           <v-row align="center" no-gutters class="my-3">
               <h2> Mounts </h2>
               <v-btn @click="addMount" icon color="green"><v-icon>mdi-plus</v-icon></v-btn>
           </v-row>
           <v-row align="center" class="mb-2" v-for="({ type, host_path, container_path }, index) in data.mounts" :key="'mount-'+index">
-            <v-col class="py-0" cols="2">
+            <v-col class="py-0" cols="12" sm="3">
               <v-select
                 label="Type"
                 :items="mountTypes"
@@ -301,7 +301,7 @@
                 @input="setMount(index, { type: $event, host_path, container_path })"
               ></v-select>
             </v-col>
-            <v-col class="py-0 pl-0">
+            <v-col cols="12" sm class="py-0 pl-sm-0">
               <v-text-field
                 label="Host path"
                 :value="host_path"
@@ -310,8 +310,8 @@
                 autocomplete="off"
               ></v-text-field>
             </v-col>
-            <div> : </div>
-            <v-col class="py-0">
+            <div class="d-none d-sm-block"> : </div>
+            <v-col cols="10" sm class="py-0">
               <v-text-field
                 label="Container path"
                 :value="container_path"
@@ -320,9 +320,9 @@
                 autocomplete="off"
               ></v-text-field>
             </v-col>
-            <div>
+            <v-col cols="2" sm="auto" class="py-0 text-right">
               <v-btn @click="delMount(index)" icon color="red"><v-icon>mdi-close</v-icon></v-btn>
-            </div>
+            </v-col>
           </v-row>
           <v-row align="center" no-gutters v-if="data.mounts && data.mounts.length > 0">
             <v-alert
@@ -347,7 +347,7 @@
             <h2> Resources </h2>
           </v-row>
           <v-row align="center" v-if="data.resources">
-            <v-col>
+            <v-col cols="12" sm="6" class="pt-6 pt-sm-3">
               <v-slider
                 v-model="data.resources.memory"
                 label="Memory"
@@ -365,7 +365,7 @@
                 </template>
               </v-slider>
             </v-col>
-            <v-col>
+            <v-col cols="12" sm="6" class="pt-6 pt-sm-3">
               <v-slider
                 v-model="data.resources.nano_cpus"
                 label="CPUs"
@@ -385,7 +385,7 @@
             </v-col>
           </v-row>
           <v-row align="center" v-if="data.resources">
-            <v-col>
+            <v-col cols="12" sm="6" class="pt-6 pt-sm-3">
               <v-slider
                 v-model="data.resources.shm_size"
                 label="Shared memory"
@@ -403,7 +403,7 @@
                 </template>
               </v-slider>
             </v-col>
-            <v-col>
+            <v-col cols="12" sm="6">
               <v-checkbox
                 @change="$set(data.resources, 'gpus', $event ? ['all'] : [])"
                 label="Enable Nvidia GPU support"
@@ -445,20 +445,23 @@
           <v-row align="center" no-gutters class="mt-3">
             <h2> Network </h2>
           </v-row>
-          <v-row align="center" class="mt-0">
-            <v-col class="py-0">
+          <v-row align="start" class="mt-0 mb-3">
+            <v-col cols="12" sm="6" class="py-0">
               <v-text-field
                 label="Hostname"
                 v-model="data.hostname"
                 autocomplete="off"
+                hint="Leave empty to use container name."
+                persistent-hint
               ></v-text-field>
             </v-col>
-            <v-col class="pt-0">
+            <v-col cols="12" sm="6" class="py-0">
               <v-combobox class="pt-0"
                 label="DNS"
                 v-model="data.dns"
                 multiple
-                hide-details
+                hint="Leave empty to use system defaults."
+                persistent-hint
               >
                 <template v-slot:selection="{ attrs, item, parent, selected }">
                   <v-chip
@@ -479,14 +482,6 @@
                   </v-chip>
                 </template>
               </v-combobox>
-            </v-col>
-          </v-row>
-          <v-row align="center" no-gutters class="mb-3">
-            <v-col>
-              <p> <i> Leave empty to use container name. </i> </p>
-            </v-col>
-            <v-col class="pl-6">
-              <p> <i> Leave empty to use system defaults.</i> </p>
             </v-col>
           </v-row>
         </template>
@@ -525,7 +520,7 @@
           </v-row>
 
           <v-row align="center">
-            <v-col>
+            <v-col cols="12" sm="6">
               <v-checkbox
                 v-model="browserPolicyContent.developer_tools"
                 label="Enable developer tools"
@@ -534,8 +529,8 @@
                 :disabled="!browserPolicyEnabled"
               ></v-checkbox>
             </v-col>
-            <v-col>
-              <p>Browser data is retained in the selected durable profile.</p>
+            <v-col cols="12" sm="6">
+              <p class="mb-0">Browser data is retained in the selected durable profile.</p>
             </v-col>
           </v-row>
         </template>
@@ -549,8 +544,7 @@
         </v-alert>
       </v-form>
     </v-card-text>
-    <v-card-actions>
-      <v-spacer></v-spacer>
+    <v-card-actions class="create-actions flex-wrap justify-end">
       <v-btn
         color="gray darken-1"
         text
@@ -908,6 +902,8 @@ export default class RoomsCreate extends Vue {
 </script>
 
 <style scoped>
+.create-actions { gap: 8px; }
+.create-actions ::v-deep .v-btn + .v-btn { margin-left: 0; }
 .browser-profile-select { margin-top: 24px; }
 .image-select ::v-deep .v-select__selections,
 .browser-profile-select ::v-deep .v-select__selections { flex-wrap: nowrap; }

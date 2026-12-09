@@ -14,7 +14,7 @@
         <v-card-title class="headline">
           Pull neko images
         </v-card-title>
-        <v-card-text>
+        <v-card-text class="pull-log">
           <template v-if="status.active && status.layers && status.layers.length > 0">
             <pre v-for="layer in status.layers" :key="layer.id">{{ layer.id }} {{ layer.status }}{{ layer.progress && ' ' + layer.progress }}</pre>
             <br />
@@ -24,7 +24,7 @@
           </template>
           <pre v-else-if="status.active">Preparing docker image pull</pre>
         </v-card-text>
-        <v-card-actions>
+        <v-card-actions class="pull-actions flex-wrap justify-end">
           <template v-if="!status.active">
             <v-select
               v-model="nekoImage"
@@ -48,7 +48,7 @@
                 </v-list-item>
               </template>
             </v-select>
-            <v-btn color="green" class="ml-2" :loading="loading" @click="Start">
+            <v-btn color="green" :loading="loading" @click="Start">
               Start
             </v-btn>
           </template>
@@ -170,7 +170,10 @@ export default class Pull extends Vue {
 </script>
 
 <style scoped>
-.image-select { min-width: 0; }
+.pull-log pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.pull-actions { gap: 8px; }
+.pull-actions ::v-deep .v-btn + .v-btn { margin-left: 0; }
+.image-select { flex: 1 1 200px; min-width: 0; width: 100%; }
 .image-select ::v-deep .v-select__selections { flex-wrap: nowrap; }
 .image-selection { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

@@ -1,13 +1,12 @@
 <template>
-  <v-container>
+  <v-container class="home-container py-4 py-sm-6">
 
-    <!-- show off-site -->
-    <div v-if="configConnections" class="text-center" style="position: absolute; left: 50%; transform: translate(-50%, -100%)">
-      <p>Ports used:</p>
+    <div v-if="configConnections" class="ports-gauge text-center mb-4">
+      <div class="ports-gauge-label mb-2">Ports used:</div>
       <v-progress-circular
         :rotate="270"
-        :size="100"
-        :width="15"
+        :size="gaugeSize"
+        :width="gaugeWidth"
         :value="(usedConnections / configConnections) * 100"
         :color="usedConnections == configConnections ? 'red' : 'blue'"
       >
@@ -15,8 +14,8 @@
       </v-progress-circular>
     </div>
 
-    <v-row>
-      <v-col class="mb-3">
+    <v-row align="center" class="mb-2">
+      <v-col cols="12" sm="auto" class="d-flex align-center py-2">
         <v-select
           v-model="autoRefresh"
           :items="autoRefreshItems"
@@ -24,8 +23,7 @@
           outlined
           hide-details
           label="Auto refresh"
-          class="mr-2"
-          style="width:100px;display:inline-block"
+          class="auto-refresh-select mr-2"
         ></v-select>
         <v-tooltip right open-delay="300">
           <template v-slot:activator="{ on, attrs }">
@@ -34,23 +32,25 @@
           <span>Manual refresh</span>
         </v-tooltip>
       </v-col>
-      <v-col class="text-right">
-        <Profiles class="mr-3" />
-        <RoomsQuick class="mr-3" />
-        <v-dialog v-model="dialog" persistent max-width="600px">
-          <template v-slot:activator="{ on, attrs }">
-            <v-btn
-              v-bind="attrs"
-              v-on="on"
-              color="success"
-              dark
-            >
-              + Add room
-            </v-btn>
-          </template>
+      <v-col cols="12" sm class="home-actions d-flex flex-wrap align-center justify-sm-end py-2">
+        <Profiles />
+        <RoomsQuick />
+        <span>
+          <v-dialog v-model="dialog" persistent max-width="600px">
+            <template v-slot:activator="{ on, attrs }">
+              <v-btn
+                v-bind="attrs"
+                v-on="on"
+                color="success"
+                dark
+              >
+                + Add room
+              </v-btn>
+            </template>
 
-          <RoomsCreate v-if="dialog" @finished="dialog = false" />
-        </v-dialog>
+            <RoomsCreate v-if="dialog" @finished="dialog = false" />
+          </v-dialog>
+        </span>
       </v-col>
     </v-row>
 
@@ -98,6 +98,14 @@ export default class Home extends Vue {
 
   get configConnections() {
     return this.$store.state.roomsConfig.connections
+  }
+
+  get gaugeSize() {
+    return this.$vuetify?.breakpoint?.xsOnly ? 80 : 100
+  }
+
+  get gaugeWidth() {
+    return this.$vuetify?.breakpoint?.xsOnly ? 10 : 15
   }
 
   get usedConnections() {
@@ -214,3 +222,13 @@ export default class Home extends Vue {
   }
 }
 </script>
+
+<style scoped>
+.auto-refresh-select {
+  width: 110px;
+  flex: 0 0 110px;
+}
+.home-actions {
+  gap: 8px 10px;
+}
+</style>

@@ -106,8 +106,7 @@
             <v-alert v-if="cloneError" type="error" outlined dense role="alert">{{ cloneError }}</v-alert>
             <v-progress-linear v-if="cloneLoading" indeterminate aria-label="Cloning and starting deployment" />
           </v-card-text>
-          <v-card-actions>
-            <v-spacer />
+          <v-card-actions class="flex-wrap justify-end">
             <v-btn text :disabled="cloneLoading" @click="CloseClone">Cancel</v-btn>
             <v-btn type="submit" color="primary" :loading="cloneLoading" :disabled="cloneLoading">Clone and start</v-btn>
           </v-card-actions>
@@ -280,35 +279,36 @@ export default class RoomsList extends Vue {
 </script>
 
 <style scoped>
-.room-name {
+/* Anchor slot selectors to .room-list so Vue 2 dynamic mobile/desktop table resizes keep styles. */
+.room-list ::v-deep .room-name {
   width: 12rem;
   min-width: 10rem;
   max-width: 14rem;
   overflow-wrap: anywhere;
 }
-.room-title { font-weight: 600; line-height: 1.4; }
-.room-profile { max-width: 100%; margin-top: 5px; }
+.room-list ::v-deep .room-title { font-weight: 600; line-height: 1.4; }
+.room-list ::v-deep .room-profile { max-width: 100%; margin-top: 5px; }
 .room-profile-tooltip { display: block; max-width: min(400px, calc(100vw - 48px)); white-space: normal; overflow-wrap: anywhere; }
-.room-profile ::v-deep .v-chip__content { min-width: 0; max-width: 100%; }
-.room-profile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.room-image {
+.room-list ::v-deep .room-profile .v-chip__content { min-width: 0; max-width: 100%; }
+.room-list ::v-deep .room-profile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-list ::v-deep .room-image {
   min-width: 0;
   max-width: min(13.5rem, 100%);
 }
-.room-image-label {
+.room-list ::v-deep .room-image-label {
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
   text-align: left;
   cursor: default;
 }
-.room-image-name {
+.room-list ::v-deep .room-image-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   line-height: 1.3;
 }
-.room-image-digest {
+.room-list ::v-deep .room-image-digest {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -323,15 +323,65 @@ export default class RoomsList extends Vue {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.room-actions {
+.room-list ::v-deep .room-actions {
   white-space: nowrap;
 }
+.room-list.v-data-table--mobile {
+  background-color: transparent !important;
+  box-shadow: none !important;
+}
+.room-list.v-data-table--mobile ::v-deep thead th {
+  border-bottom: none !important;
+  padding-bottom: 8px;
+}
+.room-list.v-data-table--mobile ::v-deep tbody {
+  gap: 12px;
+}
+.room-list.v-data-table--mobile ::v-deep tr.v-data-table__mobile-table-row {
+  display: block;
+  background-color: #1e1e1e;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.room-list.v-data-table--mobile ::v-deep tr.v-data-table__mobile-table-row:hover {
+  background-color: #242424 !important;
+}
+.room-list.v-data-table--mobile ::v-deep td.v-data-table__mobile-row {
+  padding: 6px 14px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+}
+.room-list.v-data-table--mobile ::v-deep td.v-data-table__mobile-row:last-child {
+  border-bottom: none !important;
+}
+.room-list.v-data-table--mobile ::v-deep .v-data-table__mobile-row__header {
+  flex-shrink: 0;
+  margin-right: 12px;
+  padding-right: 0;
+}
+.room-list.v-data-table--mobile ::v-deep .v-data-table__mobile-row__cell {
+  min-width: 0;
+}
+@media (max-width: 599px) {
+  .room-list ::v-deep .room-name {
+    width: auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .room-list ::v-deep .room-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    white-space: normal;
+  }
+}
 @media (min-width: 600px) {
-  .room-image {
+  .room-list ::v-deep .room-image {
     min-width: 9.5rem;
   }
   /* The optional connections column needs a narrower action cell, not smaller targets. */
-  .room-actions--compact {
+  .room-list ::v-deep .room-actions--compact {
     display: grid;
     grid-template-columns: repeat(3, 36px);
     row-gap: 4px;

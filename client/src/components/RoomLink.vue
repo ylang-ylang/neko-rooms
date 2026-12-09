@@ -1,5 +1,5 @@
 <template>
-  <div class="d-flex align-center">
+  <div class="room-link d-flex align-center flex-wrap">
     <v-text-field
       ref="input"
       :append-icon="showPass ? 'mdi-eye' : 'mdi-eye-off'"
@@ -11,30 +11,29 @@
       outlined
       readonly
       dense
+      class="room-link-input"
     ></v-text-field>
 
-    <v-spacer />
+    <div v-if="room" class="room-link-actions d-flex align-center flex-shrink-0">
+      <v-tooltip bottom>
+        <template v-slot:activator="{ on, attrs }">
+          <v-btn v-bind="attrs" v-on="on" :disabled="!room.running" :href="url" target="_blank" small>
+            <v-icon small>mdi-open-in-new</v-icon>
+          </v-btn>
+        </template>
+        <span>{{ label }}</span>
+      </v-tooltip>
 
-    <v-tooltip bottom v-if="room">
-      <template v-slot:activator="{ on, attrs }">
-        <v-btn v-bind="attrs" v-on="on" :disabled="!room.running" :href="url" target="_blank" small>
-          <v-icon small>mdi-open-in-new</v-icon>
-        </v-btn>
-      </template>
-      <span>{{ label }}</span>
-    </v-tooltip>
-
-    <v-spacer />
-
-    <v-tooltip bottom v-if="room">
-      <template v-slot:activator="{ on, attrs }">
-        <v-btn v-bind="attrs" v-on="on" :disabled="!room.running" @click="copyToClipboard" small>
-          <v-icon small v-if="copied">mdi-clipboard-check-multiple</v-icon>
-          <v-icon small v-else>mdi-clipboard-multiple-outline</v-icon>
-        </v-btn>
-      </template>
-      <span>copy link to clipboard</span>
-    </v-tooltip>
+      <v-tooltip bottom>
+        <template v-slot:activator="{ on, attrs }">
+          <v-btn v-bind="attrs" v-on="on" :disabled="!room.running" @click="copyToClipboard" small>
+            <v-icon small v-if="copied">mdi-clipboard-check-multiple</v-icon>
+            <v-icon small v-else>mdi-clipboard-multiple-outline</v-icon>
+          </v-btn>
+        </template>
+        <span>copy link to clipboard</span>
+      </v-tooltip>
+    </div>
   </div>
 </template>
 
@@ -94,3 +93,17 @@ export default class RoomLink extends Vue {
   }
 }
 </script>
+
+<style scoped>
+.room-link {
+  gap: 8px;
+  min-width: 0;
+}
+.room-link-input {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.room-link-actions {
+  gap: 8px;
+}
+</style>

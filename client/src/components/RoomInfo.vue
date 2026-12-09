@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="room-info">
     <div v-if="settingsLoading" class="text-center">
       <v-progress-circular
         :size="70"
@@ -18,8 +18,8 @@
     </v-alert>
     <template v-else>
       <div class="my-3 headline">Room members</div>
-      <v-row v-if="stats">
-        <v-col class="text-center">
+      <v-row v-if="stats" align="center">
+        <v-col cols="12" sm="auto" class="text-center">
           <div class="mb-3">
             <v-progress-circular
               :rotate="270"
@@ -32,7 +32,7 @@
             </v-progress-circular>
           </div>
         </v-col>
-        <v-col>
+        <v-col cols="12" sm>
           <v-simple-table>
             <template v-slot:default>
               <thead>
@@ -352,3 +352,19 @@ export default class RoomInfo extends Vue {
   }
 }
 </script>
+
+<style scoped>
+.room-info ::v-deep td,
+.room-info ::v-deep th {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 599px) {
+  .room-info ::v-deep tbody th {
+    width: 38% !important;
+  }
+  .room-info ::v-deep td,
+  .room-info ::v-deep th {
+    padding: 8px !important;
+  }
+}
+</style>

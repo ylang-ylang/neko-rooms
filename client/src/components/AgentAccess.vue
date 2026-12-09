@@ -17,7 +17,7 @@
               :disabled="creating" hide-details />
           </v-col>
         </v-row>
-        <v-btn class="my-4" color="primary" :loading="creating" :disabled="busy"
+        <v-btn class="create-key-btn my-4" color="primary" :loading="creating" :disabled="busy"
           @click="CreateKey">
           Create temporary key and copy instructions
         </v-btn>
@@ -39,7 +39,7 @@
           <div class="text-caption">Closing this dialog does not revoke the key. Later you can view its expiration or revoke it, but cannot retrieve these instructions again.</div>
         </section>
 
-        <div class="d-flex align-center">
+        <div class="d-flex align-center flex-wrap">
           <h3 class="text-subtitle-1">Active keys</h3>
           <v-spacer />
           <v-btn text small :loading="loading" :disabled="busy" @click="LoadKeys">Refresh list</v-btn>
@@ -48,7 +48,7 @@
         <v-alert v-if="listError" type="error" outlined dense role="alert">{{ listError }}</v-alert>
         <v-alert v-if="revokeError" type="error" outlined dense role="alert">{{ revokeError }}</v-alert>
         <v-progress-linear v-if="loading" indeterminate aria-label="Loading active keys" />
-        <v-simple-table v-if="keys.length" dense>
+        <v-simple-table v-if="keys.length" dense class="agent-keys-table">
           <thead>
             <tr><th>Label</th><th>Expires (local time)</th><th>Connections</th><th>Actions</th></tr>
           </thead>
@@ -189,6 +189,20 @@ export default class AgentAccess extends Vue {
 </script>
 
 <style scoped>
+.create-key-btn {
+  max-width: 100%;
+  height: auto !important;
+  min-height: 36px;
+  padding-top: 8px !important;
+  padding-bottom: 8px !important;
+  white-space: normal;
+}
+.create-key-btn ::v-deep .v-btn__content {
+  flex: 1 1 auto;
+  white-space: normal;
+  line-height: 1.3;
+  text-align: center;
+}
 .agent-prompt {
   display: block;
   width: 100%;
@@ -198,5 +212,14 @@ export default class AgentAccess extends Vue {
   color: inherit;
   font-family: monospace;
   resize: vertical;
+}
+@media (max-width: 599px) {
+  .agent-keys-table ::v-deep th,
+  .agent-keys-table ::v-deep td {
+    padding: 6px 8px !important;
+  }
+  .agent-keys-table ::v-deep td:first-child {
+    min-width: 6rem;
+  }
 }
 </style>
