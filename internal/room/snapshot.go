@@ -136,10 +136,24 @@ func snapshotTree(ctx context.Context, source, destination string) error {
 	return ctx.Err()
 }
 
+var cloneFileFn = cloneFile
+
 func copySnapshotFile(ctx context.Context, output, input *os.File) error {
-	if err := cloneFile(output, input); err == nil {
+	if err := cloneFileFn(output, input); err == nil {
 		return ctx.Err()
 	} else if !reflinkUnsupported(err) {
+		return err
+	}
+	// A failed FICLONE (for example, a multi-chunk OpenZFS block clone that
+	// clones some blocks before returning EINVAL) may leave partial data or
+	// non-zero file offsets. Reset both files cleanly before byte copying.
+	if err := output.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := output.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := input.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
 	// A bounded buffer keeps cancellation responsive even on large downloads.
