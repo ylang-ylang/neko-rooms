@@ -25,6 +25,17 @@ type browserCDP struct {
 	stop func() bool
 }
 
+type cdpError struct {
+	method  string
+	code    int
+	message string
+}
+
+func (err *cdpError) Error() string {
+	// CDP errors can include cookie parameters or private URLs. Do not propagate them.
+	return fmt.Sprintf("browser rejected %s", err.method)
+}
+
 func (manager *RoomManagerCtx) connectBrowser(ctx context.Context, address string) (*browserCDP, error) {
 	dial := manager.cdpDial
 	if dial == nil {
@@ -114,8 +125,16 @@ func (browser *browserCDP) callSession(ctx context.Context, session, method stri
 			continue
 		}
 		if len(message.Error) != 0 {
-			// CDP errors can include cookie parameters. Do not propagate them.
-			return fmt.Errorf("browser rejected %s", method)
+			var detail struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			}
+			_ = json.Unmarshal(message.Error, &detail)
+			return &cdpError{
+				method:  method,
+				code:    detail.Code,
+				message: detail.Message,
+			}
 		}
 		if result != nil && json.Unmarshal(message.Result, result) != nil {
 			return fmt.Errorf("invalid browser %s response", method)

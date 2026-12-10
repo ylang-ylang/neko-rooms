@@ -104,15 +104,25 @@ func (manager *RoomManagerCtx) snapshotLocalStorage(ctx context.Context, address
 				Key string `json:"storageKey"`
 			}
 			if err := browser.callSession(ctx, session, "Storage.getStorageKeyForFrame", map[string]string{"frameId": frame.Frame.ID}, &key); err != nil {
-				return err
+				if !isOpaqueStorageOriginError(err) {
+					return err
+				}
+				// Sandboxed frames (e.g. OOPIFs without allow-same-origin) can
+				// report an http(s) securityOrigin in Page.getFrameTree even
+				// though Chromium treats their committed origin as opaque and
+				// cannot serialize a storage key. Mark them opaque so restore
+				// skips them (or rejects storable descendants) like "://" frames
+				// instead of clearing the reported origin's real localStorage.
+				frame.Frame.Origin = "://"
+			} else {
+				var items struct {
+					Entries json.RawMessage `json:"entries"`
+				}
+				if err := browser.callSession(ctx, session, "DOMStorage.getDOMStorageItems", map[string]any{"storageId": map[string]any{"storageKey": key.Key, "isLocalStorage": true}}, &items); err != nil {
+					return err
+				}
+				frame.Entries = items.Entries
 			}
-			var items struct {
-				Entries json.RawMessage `json:"entries"`
-			}
-			if err := browser.callSession(ctx, session, "DOMStorage.getDOMStorageItems", map[string]any{"storageId": map[string]any{"storageKey": key.Key, "isLocalStorage": true}}, &items); err != nil {
-				return err
-			}
-			frame.Entries = items.Entries
 		}
 		for _, child := range frame.Children {
 			if err := capture(child, session); err != nil {
@@ -129,9 +139,33 @@ func (manager *RoomManagerCtx) snapshotLocalStorage(ctx context.Context, address
 	return pages, nil
 }
 
+func isOpaqueStorageOriginError(err error) bool {
+	var cdpErr *cdpError
+	if !errors.As(err, &cdpErr) {
+		return false
+	}
+	if cdpErr.method != "Storage.getStorageKeyForFrame" || cdpErr.code != -32000 {
+		return false
+	}
+	msg := strings.ToLower(cdpErr.message)
+	return strings.Contains(msg, "opaque origin") && strings.Contains(msg, "storage key")
+}
+
 func validStorageOrigin(origin string) bool {
 	parsed, err := url.Parse(origin)
 	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == ""
+}
+
+func hasStorableFrame(frame *cloneFrame) bool {
+	if validStorageOrigin(frame.Frame.Origin) {
+		return true
+	}
+	for _, child := range frame.Children {
+		if hasStorableFrame(child) {
+			return true
+		}
+	}
+	return false
 }
 
 // Restore in disposable TARGET pages with the source frame-origin topology,
@@ -150,7 +184,10 @@ func (manager *RoomManagerCtx) restoreLocalStorage(ctx context.Context, address 
 	defer browser.close()
 	for _, page := range pages {
 		if !validStorageOrigin(page.Frame.Origin) {
-			continue // about:blank/new-tab frames cannot have HTTP localStorage.
+			if hasStorableFrame(page) {
+				return errors.New("active opaque frame storage topology cannot be cloned")
+			}
+			continue // about:blank/new-tab/opaque frames cannot have HTTP localStorage.
 		}
 		if err := browser.restoreStoragePage(ctx, page); err != nil {
 			return err
@@ -168,7 +205,7 @@ func (browser *browserCDP) restoreStoragePage(ctx context.Context, page *cloneFr
 	var document func(*cloneFrame) (string, error)
 	document = func(frame *cloneFrame) (string, error) {
 		if !validStorageOrigin(frame.Frame.Origin) {
-			if len(frame.Children) != 0 {
+			if hasStorableFrame(frame) {
 				return "", errors.New("active opaque frame storage topology cannot be cloned")
 			}
 			return "", nil
