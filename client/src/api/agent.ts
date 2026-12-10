@@ -52,13 +52,13 @@ function roomAgentBaseUrl(roomName: string): string {
 }
 
 export async function listAllAgentRequests(): Promise<AgentApprovalRequest[]> {
-  const response = await api.get<{ requests: AgentApprovalRequest[] }>(`${managerBasePath}/api/agent/requests`)
-  return response.data.requests
+  const response = await api.get<{ requests?: AgentApprovalRequest[] }>(`${managerBasePath}/api/agent/requests`)
+  return Array.isArray(response.data?.requests) ? response.data.requests : []
 }
 
 export async function listAllAgentKeys(): Promise<AgentKey[]> {
-  const response = await api.get<{ keys: AgentKey[] }>(`${managerBasePath}/api/agent/keys`)
-  return response.data.keys
+  const response = await api.get<{ keys?: AgentKey[] }>(`${managerBasePath}/api/agent/keys`)
+  return Array.isArray(response.data?.keys) ? response.data.keys : []
 }
 
 export async function getAgentPrompt(roomName: string): Promise<AgentPrompt> {
@@ -67,8 +67,8 @@ export async function getAgentPrompt(roomName: string): Promise<AgentPrompt> {
 }
 
 export async function listAgentRequests(roomName: string): Promise<AgentApprovalRequest[]> {
-  const response = await api.get<{ requests: AgentApprovalRequest[] }>(`${roomAgentBaseUrl(roomName)}/requests`)
-  return response.data.requests
+  const response = await api.get<{ requests?: AgentApprovalRequest[] }>(`${roomAgentBaseUrl(roomName)}/requests`)
+  return Array.isArray(response.data?.requests) ? response.data.requests : []
 }
 
 export async function approveAgentRequest(
@@ -92,8 +92,8 @@ export async function denyAgentRequest(roomName: string, requestId: string): Pro
 }
 
 export async function listAgentKeys(roomName: string): Promise<AgentKey[]> {
-  const response = await api.get<{ keys: AgentKey[] }>(`${roomAgentBaseUrl(roomName)}/keys`)
-  return response.data.keys
+  const response = await api.get<{ keys?: AgentKey[] }>(`${roomAgentBaseUrl(roomName)}/keys`)
+  return Array.isArray(response.data?.keys) ? response.data.keys : []
 }
 
 export async function updateAgentKey(

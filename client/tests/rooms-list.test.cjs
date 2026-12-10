@@ -65,9 +65,10 @@ Vue.filter('timeago', value => 'relative ' + value)
 const plain = value => JSON.parse(JSON.stringify(value))
 const elements = nodes => nodes.filter(node => node.tag)
 const text = node => node.text || (node.children || []).map(text).join('')
-function list(usesMux = true, dispatch = async () => ({ id: 'new-room' })) {
+function list(usesMux = true, dispatch = async () => ({ id: 'new-room' }), propsData = {}) {
   return new RoomsList({
     ...compiled,
+    propsData,
     beforeCreate() { this.$store = { state: { rooms, roomsConfig: { uses_mux: usesMux } }, dispatch } },
   })
 }
@@ -76,16 +77,23 @@ function slot(instance, name, item = rooms[0]) {
   return elements(table(instance).data.scopedSlots['item.' + name]({ item }))
 }
 
-test('room columns keep original entries and optional max connections', () => {
+test('room columns hide Neko image by default and include it only when showImageColumn is enabled', () => {
   for (const usesMux of [true, false]) {
     const instance = list(usesMux)
     assert.equal(instance.rooms, rooms)
     assert.equal(table(instance).data.attrs.items, rooms)
     assert.deepEqual(plain(instance.headers.map(header => header.value)), [
       'url', 'name', ...(!usesMux ? ['max_connections'] : []),
-      'neko_image', 'status', 'created', 'actions', 'agent', 'destroy',
+      'status', 'created', 'actions', 'agent', 'destroy',
     ])
     instance.$destroy()
+
+    const withImage = list(usesMux, async () => ({ id: 'new-room' }), { showImageColumn: true })
+    assert.deepEqual(plain(withImage.headers.map(header => header.value)), [
+      'url', 'name', ...(!usesMux ? ['max_connections'] : []),
+      'neko_image', 'status', 'created', 'actions', 'agent', 'destroy',
+    ])
+    withImage.$destroy()
   }
 })
 
@@ -540,12 +548,21 @@ test('RoomsList polls global pending requests and active keys, attaches sub-rows
   assert.equal(agentBtn.data.attrs.color, 'warning')
   assert.equal(agentBtn.data.attrs.outlined, false)
 
-  // Inline Approve uses Agent's requested TTL + sliding
+  // Inline Approve uses Agent's requested TTL + sliding and optimistically shows the issued key
+  const approvedKey = {
+    ...activeKeyA,
+    key_id: 'key-approved',
+    label: 'claude: check inbox',
+    ttl_seconds: 28800,
+    sliding: true,
+  }
   requestsPayload = []
+  keysPayload = [activeKeyA, approvedKey]
   await instance.ApprovePendingRequest(pendingA)
   await settle()
   assert.deepEqual(plain(approveCalls), [[rooms[0].name, 'req-a', { ttl_seconds: 28800, sliding: true }]])
   assert.equal(instance.pendingCountForRoom(rooms[0].name), 0)
+  assert.ok(instance.activeKeysForRoom(rooms[0].name).some(k => k.key_id === 'key-approved'))
 
   // Inline PATCH updates key TTL/sliding in place
   await instance.UpdateAgentKey(activeKeyA, { ttl_seconds: 86400, sliding: true })
@@ -562,6 +579,10 @@ test('RoomsList polls global pending requests and active keys, attaches sub-rows
   await settle()
   assert.deepEqual(plain(revokeCalls), [[rooms[0].name, 'key-a']])
   assert.deepEqual(plain(instance.expandedRooms), [])
+  const afterRevokeRendered = elements(instance._render().children)
+  const emptyBar = afterRevokeRendered.find(node => node.data?.staticClass?.includes('agent-keys-empty-bar'))
+  assert.ok(emptyBar, 'expected Active Agent keys (0) status bar when no active keys remain')
+  assert.match(text(emptyBar), /Active Agent keys \(0\)/)
 
   // Destroy cleans up polling timer
   instance.$destroy()

@@ -192,7 +192,10 @@
       </template>
       <template v-slot:expanded-item="{ headers: tableHeaders, item }">
         <td :colspan="tableHeaders.length" class="room-agent-subrow pa-0">
-          <div class="room-agent-panel">
+          <div
+            class="room-agent-panel"
+            :class="{ 'room-agent-panel--pending': pendingRequestsForRoom(item.name).length > 0 }"
+          >
             <div v-if="pendingRequestsForRoom(item.name).length" class="room-agent-section">
               <div class="room-agent-section-label room-agent-section-label--pending">
                 <v-icon x-small color="amber lighten-1" class="mr-1">mdi-bell-ring-outline</v-icon>
@@ -319,6 +322,20 @@
       </template>
     </v-data-table>
 
+    <div
+      v-if="agentOverviewLoaded && visibleActiveKeys.length === 0"
+      class="agent-keys-empty-bar mt-3"
+      role="status"
+    >
+      <div class="agent-keys-empty-header">
+        <v-icon x-small color="teal lighten-2" class="mr-1">mdi-key-variant</v-icon>
+        <span>Active Agent keys (0)</span>
+      </div>
+      <span class="agent-keys-empty-hint text-caption grey--text text--lighten-1">
+        Approved temporary keys appear automatically under their room. Restarting Manager clears temporary keys.
+      </span>
+    </div>
+
     <AgentAccess v-if="agentRoomName" :key="agentRoomName" :roomName="agentRoomName" @close="onAgentDialogClose" @changed="LoadAgentOverview(true)" />
 
     <v-dialog :value="!!cloneSource" :persistent="cloneLoading" max-width="480px"
@@ -399,12 +416,14 @@ interface TTLPresetOption {
 })
 export default class RoomsList extends Vue {
   @Prop(Boolean) readonly loading!: boolean
+  @Prop({ type: Boolean, default: false }) readonly showImageColumn!: boolean
 
   public dialog = false
   public roomId = ''
   public agentRoomName = ''
   public pendingAgentRequests: AgentApprovalRequest[] = []
   public activeAgentKeys: AgentKey[] = []
+  public agentOverviewLoaded = false
   public agentActionError = ''
   public actingRequestId = ''
   public actingRequestType: '' | 'approve' | 'deny' = ''
@@ -451,6 +470,11 @@ export default class RoomsList extends Vue {
   get visiblePendingRequests(): AgentApprovalRequest[] {
     const names = this.roomNamesSet
     return this.pendingAgentRequests.filter(req => names.has(req.room_name))
+  }
+
+  get visibleActiveKeys(): AgentKey[] {
+    const names = this.roomNamesSet
+    return this.activeAgentKeys.filter(key => names.has(key.room_name))
   }
 
   get expandedRooms(): RoomEntry[] {
@@ -544,6 +568,7 @@ export default class RoomsList extends Vue {
         .then(items => {
           if (!this.destroyed && keySeq === this.agentKeysSeq) {
             this.activeAgentKeys = items
+            this.agentOverviewLoaded = true
           }
         })
         .catch((error: unknown) => {
@@ -562,12 +587,20 @@ export default class RoomsList extends Vue {
     this.actingRequestType = 'approve'
     this.agentActionError = ''
     try {
-      await approveAgentRequest(req.room_name, req.request_id, {
+      const createdKey = await approveAgentRequest(req.room_name, req.request_id, {
         ttl_seconds: req.requested_ttl_seconds || 3600,
         sliding: Boolean(req.requested_sliding),
       })
       if (!this.destroyed) {
         this.pendingAgentRequests = this.pendingAgentRequests.filter(item => item.request_id !== req.request_id)
+        if (createdKey && createdKey.key_id) {
+          this.agentKeysSeq++
+          const existingIndex = this.activeAgentKeys.findIndex(item => item.key_id === createdKey.key_id)
+          this.activeAgentKeys = existingIndex >= 0
+            ? this.activeAgentKeys.map(item => (item.key_id === createdKey.key_id ? createdKey : item))
+            : [...this.activeAgentKeys, createdKey]
+          this.agentOverviewLoaded = true
+        }
         void this.LoadAgentOverview(true)
       }
     } catch (error) {
@@ -757,7 +790,9 @@ export default class RoomsList extends Vue {
       ...(!this.$store.state.roomsConfig.uses_mux ? [
         { text: 'Max connections', value: 'max_connections' }
       ] : []),
-      { text: 'Neko image', value: 'neko_image' },
+      ...(this.showImageColumn ? [
+        { text: 'Neko image', value: 'neko_image' }
+      ] : []),
       { text: 'Status', value: 'status' },
       { text: 'Created', value: 'created' },
       {
@@ -968,10 +1003,32 @@ export default class RoomsList extends Vue {
 }
 .room-agent-panel {
   padding: 10px 16px 12px 24px;
-  border-left: 3px solid rgba(255, 193, 7, 0.45);
+  border-left: 3px solid rgba(77, 182, 172, 0.55);
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.room-agent-panel--pending {
+  border-left-color: rgba(255, 193, 7, 0.65);
+}
+.agent-keys-empty-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 14px;
+  border-radius: 6px;
+  border: 1px dashed rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.02);
+}
+.agent-keys-empty-header {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #80cbc4;
 }
 .room-agent-section {
   display: flex;
@@ -1064,10 +1121,13 @@ export default class RoomsList extends Vue {
 .room-key-sliding-switch {
   flex: 0 0 auto;
 }
+.room-list.v-data-table--mobile ::v-deep tr.v-data-table__mobile-table-row.v-data-table__expanded__row {
+  border-radius: 8px 8px 0 0;
+}
 .room-list.v-data-table--mobile ::v-deep tr.v-data-table__expanded__content {
   display: block;
   margin-top: -12px;
-  border: 1px solid rgba(255, 193, 7, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-top: none;
   border-radius: 0 0 8px 8px;
   overflow: hidden;
