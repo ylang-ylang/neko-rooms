@@ -8,6 +8,8 @@ export interface AgentKey {
   label: string;
   created_at: string;
   expires_at: string;
+  ttl_seconds: number;
+  sliding: boolean;
   active_connections: number;
 }
 
@@ -22,13 +24,21 @@ export interface AgentApprovalRequest {
   user_code: string;
   room_name: string;
   label: string;
+  requested_ttl_seconds: number;
+  requested_sliding: boolean;
   created_at: string;
   expires_at: string;
 }
 
 export interface ApproveAgentRequestPayload {
   ttl_seconds: number;
+  sliding?: boolean;
   label?: string;
+}
+
+export interface UpdateAgentKeyPayload {
+  ttl_seconds?: number;
+  sliding?: boolean;
 }
 
 // Same-origin cookies (or browser-cached BasicAuth in basic mode); never set auth headers.
@@ -55,12 +65,12 @@ export async function approveAgentRequest(
   payload: ApproveAgentRequestPayload,
 ): Promise<AgentKey> {
   const label = payload.label ? payload.label.trim() : ''
+  const body: Record<string, unknown> = { ttl_seconds: payload.ttl_seconds }
+  if (typeof payload.sliding === 'boolean') body.sliding = payload.sliding
+  if (label) body.label = label
   const response = await api.post<AgentKey>(
     `${roomAgentBaseUrl(roomName)}/requests/${encodeURIComponent(requestId)}/approve`,
-    {
-      ttl_seconds: payload.ttl_seconds,
-      ...(label ? { label } : {}),
-    },
+    body,
   )
   return response.data
 }
@@ -72,6 +82,21 @@ export async function denyAgentRequest(roomName: string, requestId: string): Pro
 export async function listAgentKeys(roomName: string): Promise<AgentKey[]> {
   const response = await api.get<{ keys: AgentKey[] }>(`${roomAgentBaseUrl(roomName)}/keys`)
   return response.data.keys
+}
+
+export async function updateAgentKey(
+  roomName: string,
+  keyId: string,
+  payload: UpdateAgentKeyPayload,
+): Promise<AgentKey> {
+  const body: UpdateAgentKeyPayload = {}
+  if (typeof payload.ttl_seconds === 'number') body.ttl_seconds = payload.ttl_seconds
+  if (typeof payload.sliding === 'boolean') body.sliding = payload.sliding
+  const response = await api.patch<AgentKey>(
+    `${roomAgentBaseUrl(roomName)}/keys/${encodeURIComponent(keyId)}`,
+    body,
+  )
+  return response.data
 }
 
 export async function revokeAgentKey(roomName: string, keyId: string): Promise<void> {

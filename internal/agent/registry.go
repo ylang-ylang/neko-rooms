@@ -18,13 +18,14 @@ import (
 
 const (
 	defaultTTLSeconds = 3600
-	maxTTLSeconds     = 86400
+	maxTTLSeconds     = 604800
 )
 
 var (
 	errUnauthorized = errors.New("missing, invalid, expired or revoked temporary bearer key")
 	errWrongRoom    = errors.New("temporary key belongs to another room")
 	errShutdown     = errors.New("agent access manager is shut down")
+	errKeyNotFound  = errors.New("temporary key not found in this room")
 )
 
 // KeyMetadata deliberately contains neither the token nor its hash.
@@ -34,14 +35,18 @@ type KeyMetadata struct {
 	Label             string    `json:"label"`
 	CreatedAt         time.Time `json:"created_at"`
 	ExpiresAt         time.Time `json:"expires_at"`
+	TTLSeconds        int       `json:"ttl_seconds"`
+	Sliding           bool      `json:"sliding"`
 	ActiveConnections int       `json:"active_connections"`
 }
 
 type keyRecord struct {
-	metadata KeyMetadata
-	hash     [sha256.Size]byte
-	timer    *time.Timer
-	sessions map[*session]struct{}
+	metadata    KeyMetadata
+	hash        [sha256.Size]byte
+	timer       *time.Timer
+	timerGen    uint64
+	lastRenewed time.Time
+	sessions    map[*session]struct{}
 }
 
 // The registry lock linearizes authorization+registration, revocation and
@@ -60,7 +65,7 @@ func newRegistry() *registry {
 	}
 }
 
-func (r *registry) issue(room, label string, ttl int64) (KeyMetadata, string, error) {
+func (r *registry) issue(room, label string, ttl int, sliding bool) (KeyMetadata, string, error) {
 	var random [48]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return KeyMetadata{}, "", err
@@ -69,14 +74,17 @@ func (r *registry) issue(room, label string, ttl int64) (KeyMetadata, string, er
 	now := time.Now().UTC()
 	record := &keyRecord{
 		metadata: KeyMetadata{
-			KeyID:     hex.EncodeToString(random[32:]),
-			RoomName:  room,
-			Label:     label,
-			CreatedAt: now,
-			ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
+			KeyID:      hex.EncodeToString(random[32:]),
+			RoomName:   room,
+			Label:      label,
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(time.Duration(ttl) * time.Second),
+			TTLSeconds: ttl,
+			Sliding:    sliding,
 		},
-		hash:     sha256.Sum256([]byte(token)),
-		sessions: make(map[*session]struct{}),
+		hash:        sha256.Sum256([]byte(token)),
+		lastRenewed: now,
+		sessions:    make(map[*session]struct{}),
 	}
 
 	r.mu.Lock()
@@ -86,14 +94,27 @@ func (r *registry) issue(room, label string, ttl int64) (KeyMetadata, string, er
 	}
 	r.byHash[record.hash] = record
 	r.byID[record.metadata.KeyID] = record
-	record.timer = time.AfterFunc(time.Until(record.metadata.ExpiresAt), func() {
+	r.scheduleExpiryLocked(record)
+	return record.metadata, token, nil
+}
+
+func (r *registry) scheduleExpiryLocked(record *keyRecord) {
+	if record.timer != nil {
+		record.timer.Stop()
+	}
+	record.timerGen++
+	gen := record.timerGen
+	wait := time.Until(record.metadata.ExpiresAt)
+	if wait < 0 {
+		wait = 0
+	}
+	record.timer = time.AfterFunc(wait, func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		if r.byID[record.metadata.KeyID] == record {
+		if r.byID[record.metadata.KeyID] == record && record.timerGen == gen {
 			r.invalidateLocked(record)
 		}
 	})
-	return record.metadata, token, nil
 }
 
 func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord, *session, error) {
@@ -103,17 +124,94 @@ func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord,
 	if token == "" || record == nil || r.closed {
 		return nil, nil, errUnauthorized
 	}
-	if !time.Now().Before(record.metadata.ExpiresAt) {
+	now := time.Now().UTC()
+	if !now.Before(record.metadata.ExpiresAt) {
 		r.invalidateLocked(record)
 		return nil, nil, errUnauthorized
 	}
 	if record.metadata.RoomName != room {
 		return nil, nil, errWrongRoom
 	}
-	ctx, cancel := context.WithDeadline(ctx, record.metadata.ExpiresAt)
+	if record.metadata.Sliding {
+		record.metadata.ExpiresAt = now.Add(time.Duration(record.metadata.TTLSeconds) * time.Second)
+		record.lastRenewed = now
+		r.scheduleExpiryLocked(record)
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	s := &session{ctx: ctx, cancel: cancel}
 	record.sessions[s] = struct{}{}
 	return record, s, nil
+}
+
+// touch extends a sliding key's expiry on active client-to-upstream WebSocket
+// traffic, throttled so high-frequency frames do not spam timer resets.
+func (r *registry) touch(record *keyRecord) {
+	if record == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed || r.byID[record.metadata.KeyID] != record {
+		return
+	}
+	if !record.metadata.Sliding {
+		return
+	}
+	now := time.Now().UTC()
+	if !now.Before(record.metadata.ExpiresAt) {
+		r.invalidateLocked(record)
+		return
+	}
+	ttl := time.Duration(record.metadata.TTLSeconds) * time.Second
+	minAdvance := ttl / 4
+	if minAdvance > time.Second {
+		minAdvance = time.Second
+	}
+	if !record.lastRenewed.IsZero() && now.Sub(record.lastRenewed) < minAdvance {
+		return
+	}
+	record.metadata.ExpiresAt = now.Add(ttl)
+	record.lastRenewed = now
+	r.scheduleExpiryLocked(record)
+}
+
+func (r *registry) update(room, keyID string, ttlSeconds *int, sliding *bool) (KeyMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return KeyMetadata{}, errShutdown
+	}
+	record := r.byID[keyID]
+	if record == nil || record.metadata.RoomName != room {
+		return KeyMetadata{}, errKeyNotFound
+	}
+	now := time.Now().UTC()
+	if !now.Before(record.metadata.ExpiresAt) {
+		r.invalidateLocked(record)
+		return KeyMetadata{}, errKeyNotFound
+	}
+	if ttlSeconds != nil {
+		record.metadata.TTLSeconds = *ttlSeconds
+		record.metadata.ExpiresAt = now.Add(time.Duration(*ttlSeconds) * time.Second)
+		record.lastRenewed = now
+		r.scheduleExpiryLocked(record)
+	}
+	if sliding != nil {
+		wasSliding := record.metadata.Sliding
+		record.metadata.Sliding = *sliding
+		if !wasSliding && *sliding && ttlSeconds == nil {
+			record.lastRenewed = time.Time{}
+		}
+	}
+	metadata := record.metadata
+	for s := range record.sessions {
+		s.mu.Lock()
+		if !s.closed && s.client != nil {
+			metadata.ActiveConnections++
+		}
+		s.mu.Unlock()
+	}
+	return metadata, nil
 }
 
 func (r *registry) release(record *keyRecord, s *session) {
@@ -185,7 +283,10 @@ func (r *registry) hasKey(keyID string) bool {
 func (r *registry) invalidateLocked(record *keyRecord) {
 	delete(r.byHash, record.hash)
 	delete(r.byID, record.metadata.KeyID)
-	record.timer.Stop()
+	record.timerGen++
+	if record.timer != nil {
+		record.timer.Stop()
+	}
 	for s := range record.sessions {
 		s.close()
 		delete(record.sessions, s)

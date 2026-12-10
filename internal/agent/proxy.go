@@ -91,7 +91,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isDevToolsPath(upstreamPath) && websocket.IsWebSocketUpgrade(r) {
 		upstream.Scheme = "ws"
-		m.proxyWebSocket(w, r, session, upstream)
+		m.proxyWebSocket(w, r, record, session, upstream)
 		return
 	}
 	if upstreamPath != "/json" && !strings.HasPrefix(upstreamPath, "/json/") {
@@ -197,7 +197,7 @@ func rewriteDebuggerURLs(value any, public *url.URL) error {
 	return nil
 }
 
-func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, session *session, upstreamURL *url.URL) {
+func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record *keyRecord, session *session, upstreamURL *url.URL) {
 	dialer := m.dialer
 	dial := dialer.NetDialContext
 	dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -244,16 +244,18 @@ func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, session
 	// does not own hijacked connections; registry teardown closes both ends.
 	done := make(chan struct{})
 	go func() {
-		relayWebSocket(upstream, client)
+		relayWebSocket(upstream, client, func() {
+			m.registry.touch(record)
+		})
 		session.close()
 		close(done)
 	}()
-	relayWebSocket(client, upstream)
+	relayWebSocket(client, upstream, nil)
 	session.close()
 	<-done
 }
 
-func relayWebSocket(destination, source *websocket.Conn) {
+func relayWebSocket(destination, source *websocket.Conn, onMessage func()) {
 	for {
 		kind, reader, err := source.NextReader()
 		if err != nil {
@@ -269,6 +271,9 @@ func relayWebSocket(destination, source *websocket.Conn) {
 		}
 		if err := writer.Close(); err != nil {
 			return
+		}
+		if onMessage != nil {
+			onMessage()
 		}
 	}
 }

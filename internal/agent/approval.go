@@ -53,35 +53,43 @@ const (
 
 // PendingRequestMetadata deliberately omits poll_token, its hash, and any pickup secret.
 type PendingRequestMetadata struct {
-	RequestID string    `json:"request_id"`
-	UserCode  string    `json:"user_code"`
-	RoomName  string    `json:"room_name"`
-	Label     string    `json:"label"`
-	CreatedAt time.Time `json:"created_at"`
-	ExpiresAt time.Time `json:"expires_at"`
+	RequestID           string    `json:"request_id"`
+	UserCode            string    `json:"user_code"`
+	RoomName            string    `json:"room_name"`
+	Label               string    `json:"label"`
+	RequestedTTLSeconds int       `json:"requested_ttl_seconds"`
+	RequestedSliding    bool      `json:"requested_sliding"`
+	CreatedAt           time.Time `json:"created_at"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 type approvedPickup struct {
 	keyID           string
 	token           string
 	cdpURL          string
+	approvedAt      time.Time
 	expiresAt       time.Time
 	pickupExpiresAt time.Time
+	ttlSeconds      int
+	sliding         bool
 	instructions    string
 	timer           *time.Timer
+	timerGen        uint64
 }
 
 type approvalRecord struct {
-	id             string
-	roomName       string
-	userCode       string
-	label          string
-	pollTokenHash  [sha256.Size]byte
-	status         requestStatus
-	createdAt      time.Time
-	expiresAt      time.Time
-	retentionUntil time.Time
-	pickup         *approvedPickup
+	id                  string
+	roomName            string
+	userCode            string
+	label               string
+	requestedTTLSeconds int
+	requestedSliding    bool
+	pollTokenHash       [sha256.Size]byte
+	status              requestStatus
+	createdAt           time.Time
+	expiresAt           time.Time
+	retentionUntil      time.Time
+	pickup              *approvedPickup
 }
 
 type approvalStore struct {
@@ -140,7 +148,7 @@ func generateUserCode() (string, error) {
 	return string(out[:]), nil
 }
 
-func (s *approvalStore) create(roomName, rawLabel string) (PendingRequestMetadata, string, int, error) {
+func (s *approvalStore) create(roomName, rawLabel string, requestedTTL int, requestedSliding bool) (PendingRequestMetadata, string, int, error) {
 	var random [48]byte
 	if _, err := rand.Read(random[:]); err != nil {
 		return PendingRequestMetadata{}, "", 0, err
@@ -153,6 +161,9 @@ func (s *approvalStore) create(roomName, rawLabel string) (PendingRequestMetadat
 	pollToken := base64.RawURLEncoding.EncodeToString(random[16:])
 	pollHash := sha256.Sum256([]byte(pollToken))
 	label := sanitizeLabel(rawLabel)
+	if requestedTTL <= 0 || requestedTTL > maxTTLSeconds {
+		requestedTTL = defaultTTLSeconds
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -199,23 +210,27 @@ func (s *approvalStore) create(roomName, rawLabel string) (PendingRequestMetadat
 
 	expiresAt := now.Add(s.requestTTL)
 	rec := &approvalRecord{
-		id:            requestID,
-		roomName:      roomName,
-		userCode:      userCode,
-		label:         label,
-		pollTokenHash: pollHash,
-		status:        requestStatusPending,
-		createdAt:     now,
-		expiresAt:     expiresAt,
+		id:                  requestID,
+		roomName:            roomName,
+		userCode:            userCode,
+		label:               label,
+		requestedTTLSeconds: requestedTTL,
+		requestedSliding:    requestedSliding,
+		pollTokenHash:       pollHash,
+		status:              requestStatusPending,
+		createdAt:           now,
+		expiresAt:           expiresAt,
 	}
 	s.records[requestID] = rec
 	return PendingRequestMetadata{
-		RequestID: rec.id,
-		UserCode:  rec.userCode,
-		RoomName:  rec.roomName,
-		Label:     rec.label,
-		CreatedAt: rec.createdAt,
-		ExpiresAt: rec.expiresAt,
+		RequestID:           rec.id,
+		UserCode:            rec.userCode,
+		RoomName:            rec.roomName,
+		Label:               rec.label,
+		RequestedTTLSeconds: rec.requestedTTLSeconds,
+		RequestedSliding:    rec.requestedSliding,
+		CreatedAt:           rec.createdAt,
+		ExpiresAt:           rec.expiresAt,
 	}, pollToken, 0, nil
 }
 
@@ -231,12 +246,14 @@ func (s *approvalStore) listPending(roomName string) []PendingRequestMetadata {
 			continue
 		}
 		pending = append(pending, PendingRequestMetadata{
-			RequestID: rec.id,
-			UserCode:  rec.userCode,
-			RoomName:  rec.roomName,
-			Label:     rec.label,
-			CreatedAt: rec.createdAt,
-			ExpiresAt: rec.expiresAt,
+			RequestID:           rec.id,
+			UserCode:            rec.userCode,
+			RoomName:            rec.roomName,
+			Label:               rec.label,
+			RequestedTTLSeconds: rec.requestedTTLSeconds,
+			RequestedSliding:    rec.requestedSliding,
+			CreatedAt:           rec.createdAt,
+			ExpiresAt:           rec.expiresAt,
 		})
 	}
 	sort.Slice(pending, func(i, j int) bool {
@@ -248,9 +265,32 @@ func (s *approvalStore) listPending(roomName string) []PendingRequestMetadata {
 	return pending
 }
 
+func (s *approvalStore) schedulePickupTimerLocked(rec *approvalRecord, pickup *approvedPickup, now time.Time) {
+	if pickup.timer != nil {
+		pickup.timer.Stop()
+	}
+	pickup.timerGen++
+	gen := pickup.timerGen
+	wait := pickup.pickupExpiresAt.Sub(now)
+	if wait < 0 {
+		wait = 0
+	}
+	requestID := rec.id
+	pickup.timer = time.AfterFunc(wait, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if current := s.records[requestID]; current == rec && current.pickup == pickup && pickup.timerGen == gen {
+			current.wipePickupLocked()
+			current.status = requestStatusExpired
+			current.retentionUntil = s.now().Add(terminalRetention)
+		}
+	})
+}
+
 func (s *approvalStore) approve(
 	roomName, requestID, labelOverride string,
-	ttl int64,
+	ttlOverride *int,
+	slidingOverride *bool,
 	cdpURL string,
 	reg *registry,
 ) (KeyMetadata, error) {
@@ -278,7 +318,19 @@ func (s *approvalStore) approve(
 	if override := sanitizeLabel(labelOverride); override != "" {
 		effectiveLabel = override
 	}
-	metadata, token, err := reg.issue(roomName, effectiveLabel, ttl)
+	effectiveTTL := rec.requestedTTLSeconds
+	if effectiveTTL <= 0 || effectiveTTL > maxTTLSeconds {
+		effectiveTTL = defaultTTLSeconds
+	}
+	if ttlOverride != nil {
+		effectiveTTL = *ttlOverride
+	}
+	effectiveSliding := rec.requestedSliding
+	if slidingOverride != nil {
+		effectiveSliding = *slidingOverride
+	}
+
+	metadata, token, err := reg.issue(roomName, effectiveLabel, effectiveTTL, effectiveSliding)
 	if err != nil {
 		return KeyMetadata{}, err
 	}
@@ -291,25 +343,16 @@ func (s *approvalStore) approve(
 		keyID:           metadata.KeyID,
 		token:           token,
 		cdpURL:          cdpURL,
+		approvedAt:      now,
 		expiresAt:       metadata.ExpiresAt,
 		pickupExpiresAt: pickupExpires,
-		instructions:    agentPrompt(cdpURL, token, metadata.ExpiresAt),
+		ttlSeconds:      metadata.TTLSeconds,
+		sliding:         metadata.Sliding,
+		instructions:    agentPrompt(cdpURL, token, metadata.ExpiresAt, metadata.TTLSeconds, metadata.Sliding),
 	}
 	rec.status = requestStatusApproved
 	rec.pickup = pickup
-	wait := pickupExpires.Sub(now)
-	if wait < 0 {
-		wait = 0
-	}
-	pickup.timer = time.AfterFunc(wait, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if current := s.records[requestID]; current == rec && current.pickup == pickup {
-			current.wipePickupLocked()
-			current.status = requestStatusExpired
-			current.retentionUntil = s.now().Add(terminalRetention)
-		}
-	})
+	s.schedulePickupTimerLocked(rec, pickup, now)
 	return metadata, nil
 }
 
@@ -346,6 +389,8 @@ type pollResult struct {
 	cdpURL       string
 	token        string
 	expiresAt    time.Time
+	ttlSeconds   int
+	sliding      bool
 	instructions string
 }
 
@@ -402,6 +447,8 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 			cdpURL:       pickup.cdpURL,
 			token:        pickup.token,
 			expiresAt:    pickup.expiresAt,
+			ttlSeconds:   pickup.ttlSeconds,
+			sliding:      pickup.sliding,
 			instructions: pickup.instructions,
 		}
 		// One-time pickup: wipe raw token immediately and mark consumed.
@@ -419,6 +466,33 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 			status:    requestStatusConsumed,
 			requestID: rec.id,
 		}, nil
+	}
+}
+
+func (s *approvalStore) syncPickupForKey(meta KeyMetadata) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for _, rec := range s.records {
+		if rec.status == requestStatusApproved && rec.pickup != nil && rec.pickup.keyID == meta.KeyID {
+			pickup := rec.pickup
+			pickup.expiresAt = meta.ExpiresAt
+			pickup.ttlSeconds = meta.TTLSeconds
+			pickup.sliding = meta.Sliding
+			pickup.instructions = agentPrompt(pickup.cdpURL, pickup.token, meta.ExpiresAt, meta.TTLSeconds, meta.Sliding)
+			pickupExpires := pickup.approvedAt.Add(s.pickupTTL)
+			if meta.ExpiresAt.Before(pickupExpires) {
+				pickupExpires = meta.ExpiresAt
+			}
+			pickup.pickupExpiresAt = pickupExpires
+			if !now.Before(pickup.pickupExpiresAt) {
+				rec.wipePickupLocked()
+				rec.status = requestStatusExpired
+				rec.retentionUntil = now.Add(terminalRetention)
+			} else {
+				s.schedulePickupTimerLocked(rec, pickup, now)
+			}
+		}
 	}
 }
 
@@ -449,6 +523,7 @@ func (rec *approvalRecord) wipePickupLocked() {
 	if rec.pickup == nil {
 		return
 	}
+	rec.pickup.timerGen++
 	if rec.pickup.timer != nil {
 		rec.pickup.timer.Stop()
 	}
@@ -498,6 +573,7 @@ func shortDevicePrompt(roomName, requestURL string) string {
 	return fmt.Sprintf(
 		"Connect to my Neko browser room %q (no key in chat):\n"+
 			"1. Run: curl -sS -X POST %s -H 'Content-Type: application/json' -d '{\"label\":\"<your-name>\"}'\n"+
+			"   Optional JSON fields: \"ttl_seconds\" (900/3600/28800/86400/604800, default 3600), \"sliding\" (true/false, default false).\n"+
 			"2. Send me ONLY the user_code to approve in Neko (never share poll_token or bearer token), then follow the returned instructions.",
 		roomName, requestURL,
 	)

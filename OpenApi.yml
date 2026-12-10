@@ -461,6 +461,47 @@ paths:
         '500':
           description: Internal server error
   /api/agent/rooms/{roomName}/keys/{keyId}:
+    patch:
+      tags:
+        - agent
+      summary: Update an active Agent key's TTL duration and/or sliding renewal setting
+      operationId: agentKeyUpdate
+      security:
+        - managerSession: []
+        - managerBasicAuth: []
+      parameters:
+        - in: path
+          name: roomName
+          required: true
+          description: Stable room name, URL-encoded as a single path segment
+          schema:
+            type: string
+        - in: path
+          name: keyId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentKeyUpdate'
+      responses:
+        '200':
+          description: Updated active key metadata without raw secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentKey'
+        '400':
+          description: Invalid TTL, sliding flag, or empty request
+        '401':
+          description: Management authentication required
+        '404':
+          description: Room or key not found
+        '503':
+          description: Service unavailable
     delete:
       tags:
         - agent
@@ -1008,7 +1049,7 @@ components:
           description: Short zero-secret Device Approval prompt
     AgentApprovalRequest:
       type: object
-      required: [request_id, user_code, room_name, label, created_at, expires_at]
+      required: [request_id, user_code, room_name, label, requested_ttl_seconds, requested_sliding, created_at, expires_at]
       properties:
         request_id:
           type: string
@@ -1018,6 +1059,14 @@ components:
           type: string
         label:
           type: string
+        requested_ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 604800
+          default: 3600
+        requested_sliding:
+          type: boolean
+          default: false
         created_at:
           type: string
           format: date-time
@@ -1030,14 +1079,29 @@ components:
         ttl_seconds:
           type: integer
           minimum: 1
-          maximum: 86400
-          default: 3600
+          maximum: 604800
+          description: Optional override for key lifetime in seconds; omits to inherit requested_ttl_seconds
+        sliding:
+          type: boolean
+          description: Optional override for sliding renewal; omits to inherit requested_sliding
         label:
           type: string
           default: ''
+    AgentKeyUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 604800
+          description: New TTL duration in seconds; recalculates expires_at from now
+        sliding:
+          type: boolean
+          description: Enable or disable sliding renewal on active CDP traffic
     AgentKey:
       type: object
-      required: [key_id, room_name, label, created_at, expires_at, active_connections]
+      required: [key_id, room_name, label, created_at, expires_at, ttl_seconds, sliding, active_connections]
       properties:
         key_id:
           type: string
@@ -1051,6 +1115,12 @@ components:
         expires_at:
           type: string
           format: date-time
+        ttl_seconds:
+          type: integer
+          minimum: 1
+          maximum: 604800
+        sliding:
+          type: boolean
         active_connections:
           type: integer
           minimum: 0

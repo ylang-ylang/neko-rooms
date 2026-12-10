@@ -57,6 +57,7 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 				{"POST", apiBase + "/requests/unknown/approve"},
 				{"POST", apiBase + "/requests/unknown/deny"},
 				{"GET", keysAPI},
+				{"PATCH", keysAPI + "/unknown"},
 				{"DELETE", keysAPI + "/unknown"},
 			} {
 				w := call(check.method, check.path, `{}`, "")
@@ -104,6 +105,12 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 			}
 			if w := call("GET", keysAPI, "", "Bearer "+pickup.Token); w.Code != 401 {
 				t.Fatal("temporary key bypassed native admin authentication")
+			}
+			if w := call("PATCH", keysAPI+"/"+keyMeta.KeyID, `{"ttl_seconds":604800,"sliding":true}`, "Bearer "+pickup.Token); w.Code != 401 {
+				t.Fatal("temporary key bypassed native admin authentication on PATCH")
+			}
+			if w := call("PATCH", keysAPI+"/"+keyMeta.KeyID, `{"ttl_seconds":604800,"sliding":true}`, "admin"); w.Code != 200 {
+				t.Fatalf("native admin could not PATCH key: %d %s", w.Code, w.Body.String())
 			}
 			if w := call("GET", "/rooms/stable/json/version", "", "admin"); w.Code != 401 || w.Header().Get("WWW-Authenticate") != "Bearer" {
 				t.Fatalf("public CDP used Basic/native auth or fallback: %d", w.Code)

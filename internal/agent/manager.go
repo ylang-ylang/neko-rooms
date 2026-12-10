@@ -72,6 +72,7 @@ func (m *Manager) Mount(r chi.Router) {
 		})
 		r.Route("/keys", func(r chi.Router) {
 			r.Get("/", m.listKeys)
+			r.Patch("/{keyID}", m.updateKey)
 			r.Delete("/{keyID}", m.revokeKey)
 		})
 	})
@@ -115,6 +116,29 @@ func (m *Manager) listRequests(w http.ResponseWriter, r *http.Request) {
 	}{Requests: m.approvals.listPending(room)})
 }
 
+func parseStrictTTL(raw json.RawMessage) (int, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, fmt.Errorf("ttl_seconds must be an integer between 1 and %d", maxTTLSeconds)
+	}
+	var seconds int64
+	if err := json.Unmarshal(trimmed, &seconds); err != nil || seconds <= 0 || seconds > maxTTLSeconds {
+		return 0, fmt.Errorf("ttl_seconds must be an integer between 1 and %d", maxTTLSeconds)
+	}
+	return int(seconds), nil
+}
+
+func parseStrictBool(raw json.RawMessage, field string) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, nil
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		return false, nil
+	}
+	return false, fmt.Errorf("%s must be a boolean", field)
+}
+
 func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
@@ -126,16 +150,19 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to read request body", http.StatusBadRequest)
 		return
 	}
-	ttl := int64(defaultTTLSeconds)
+	var ttlOverride *int
+	var slidingOverride *bool
 	label := ""
 	if len(bytes.TrimSpace(raw)) > 0 {
 		var request *struct {
 			TTLSeconds json.RawMessage `json:"ttl_seconds"`
+			Sliding    json.RawMessage `json:"sliding"`
 			Label      string          `json:"label"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&request); err != nil || request == nil {
-			http.Error(w, "expected a JSON object with optional ttl_seconds and label", http.StatusBadRequest)
+			http.Error(w, "expected a JSON object with optional ttl_seconds, sliding and label", http.StatusBadRequest)
 			return
 		}
 		var extra any
@@ -144,12 +171,20 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if request.TTLSeconds != nil {
-			var seconds int64
-			if err := json.Unmarshal(request.TTLSeconds, &seconds); err != nil || seconds <= 0 || seconds > maxTTLSeconds {
-				http.Error(w, "ttl_seconds must be an integer between 1 and 86400", http.StatusBadRequest)
+			seconds, err := parseStrictTTL(request.TTLSeconds)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			ttl = seconds
+			ttlOverride = &seconds
+		}
+		if request.Sliding != nil {
+			sliding, err := parseStrictBool(request.Sliding, "sliding")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			slidingOverride = &sliding
 		}
 		label = request.Label
 	}
@@ -162,7 +197,7 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	metadata, err := m.approvals.approve(room, chi.URLParam(r, "requestID"), label, ttl, base.String(), m.registry)
+	metadata, err := m.approvals.approve(room, chi.URLParam(r, "requestID"), label, ttlOverride, slidingOverride, base.String(), m.registry)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -223,19 +258,40 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	label := ""
+	requestedTTL := defaultTTLSeconds
+	requestedSliding := false
 	if len(bytes.TrimSpace(raw)) > 0 {
 		var payload *struct {
-			Label string `json:"label"`
+			Label      string          `json:"label"`
+			TTLSeconds json.RawMessage `json:"ttl_seconds"`
+			Sliding    json.RawMessage `json:"sliding"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&payload); err != nil || payload == nil {
-			http.Error(w, "expected a JSON object with optional label", http.StatusBadRequest)
+			http.Error(w, "expected a JSON object with optional label, ttl_seconds and sliding", http.StatusBadRequest)
 			return
 		}
 		var extra any
 		if err := decoder.Decode(&extra); err != io.EOF {
 			http.Error(w, "expected a single JSON object", http.StatusBadRequest)
 			return
+		}
+		if payload.TTLSeconds != nil {
+			seconds, err := parseStrictTTL(payload.TTLSeconds)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			requestedTTL = seconds
+		}
+		if payload.Sliding != nil {
+			sliding, err := parseStrictBool(payload.Sliding, "sliding")
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			requestedSliding = sliding
 		}
 		label = payload.Label
 	}
@@ -244,7 +300,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	meta, pollToken, retryAfter, err := m.approvals.create(room, label)
+	meta, pollToken, retryAfter, err := m.approvals.create(room, label, requestedTTL, requestedSliding)
 	if err != nil {
 		if errors.Is(err, errTooManyRequests) {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -261,6 +317,8 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		PollToken           string    `json:"poll_token"`
 		PollURL             string    `json:"poll_url"`
 		PollIntervalSeconds int       `json:"poll_interval_seconds"`
+		RequestedTTLSeconds int       `json:"requested_ttl_seconds"`
+		RequestedSliding    bool      `json:"requested_sliding"`
 		ExpiresAt           time.Time `json:"expires_at"`
 		Instructions        string    `json:"instructions"`
 	}{
@@ -269,6 +327,8 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		PollToken:           pollToken,
 		PollURL:             pollURL,
 		PollIntervalSeconds: pollIntervalSeconds,
+		RequestedTTLSeconds: meta.RequestedTTLSeconds,
+		RequestedSliding:    meta.RequestedSliding,
 		ExpiresAt:           meta.ExpiresAt,
 		Instructions:        requestPollingInstructions(room, meta.UserCode, pollURL, pollToken),
 	})
@@ -324,6 +384,8 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 			CDPURL       string        `json:"cdp_url"`
 			Token        string        `json:"token"`
 			ExpiresAt    time.Time     `json:"expires_at"`
+			TTLSeconds   int           `json:"ttl_seconds"`
+			Sliding      bool          `json:"sliding"`
 			Instructions string        `json:"instructions"`
 		}{
 			Status:       res.status,
@@ -332,6 +394,8 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 			CDPURL:       res.cdpURL,
 			Token:        res.token,
 			ExpiresAt:    res.expiresAt,
+			TTLSeconds:   res.ttlSeconds,
+			Sliding:      res.sliding,
 			Instructions: res.instructions,
 		})
 	default:
@@ -353,6 +417,71 @@ func (m *Manager) listKeys(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		Keys []KeyMetadata `json:"keys"`
 	}{Keys: m.registry.list(room)})
+}
+
+func (m *Manager) updateKey(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "unable to read request body", http.StatusBadRequest)
+		return
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		http.Error(w, "expected a JSON object with ttl_seconds and/or sliding", http.StatusBadRequest)
+		return
+	}
+	var payload *struct {
+		TTLSeconds json.RawMessage `json:"ttl_seconds"`
+		Sliding    json.RawMessage `json:"sliding"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil || payload == nil {
+		http.Error(w, "expected a JSON object with ttl_seconds and/or sliding", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		http.Error(w, "expected a single JSON object", http.StatusBadRequest)
+		return
+	}
+	if payload.TTLSeconds == nil && payload.Sliding == nil {
+		http.Error(w, "at least one of ttl_seconds or sliding is required", http.StatusBadRequest)
+		return
+	}
+	var ttlUpdate *int
+	var slidingUpdate *bool
+	if payload.TTLSeconds != nil {
+		seconds, err := parseStrictTTL(payload.TTLSeconds)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ttlUpdate = &seconds
+	}
+	if payload.Sliding != nil {
+		sliding, err := parseStrictBool(payload.Sliding, "sliding")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		slidingUpdate = &sliding
+	}
+	updated, err := m.registry.update(chi.URLParam(r, "roomName"), chi.URLParam(r, "keyID"), ttlUpdate, slidingUpdate)
+	if err != nil {
+		if errors.Is(err, errShutdown) {
+			http.Error(w, "unable to update temporary key", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "temporary key not found in this room", http.StatusNotFound)
+		return
+	}
+	m.approvals.syncPickupForKey(updated)
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (m *Manager) revokeKey(w http.ResponseWriter, r *http.Request) {
@@ -433,11 +562,17 @@ func firstHeader(value string) string {
 	return strings.TrimSpace(strings.Split(value, ",")[0])
 }
 
-func agentPrompt(cdpURL, token string, expires time.Time) string {
+func agentPrompt(cdpURL, token string, expires time.Time, ttlSeconds int, sliding bool) string {
+	expiryLine := fmt.Sprintf("Expires: %s (UTC) (TTL: %ds, fixed). Connections close when the key expires, is revoked, or Manager restarts.",
+		expires.UTC().Format(time.RFC3339Nano), ttlSeconds)
+	if sliding {
+		expiryLine = fmt.Sprintf("Expires: %s (UTC) (TTL: %ds, sliding renewal enabled: extends by %ds on active CDP traffic). Connections close when the key expires, is revoked, or Manager restarts.",
+			expires.UTC().Format(time.RFC3339Nano), ttlSeconds, ttlSeconds)
+	}
 	return fmt.Sprintf(`Connect through CDP to the same Chromium currently displayed in this Neko room. Do not launch a browser.
 CDP URL: %s
 Temporary authentication header: Authorization: Bearer %s
-Expires: %s (UTC). Connections close when the key expires, is revoked, or Manager restarts.
+%s
 
 Node.js (Playwright):
 const browser = await chromium.connectOverCDP(%q, { headers: { Authorization: %q } });
@@ -455,6 +590,6 @@ When I say "pause", stop and reply "paused". Wait until I explicitly say "resume
 Never send raw CDP Browser.close or close the shared context or pages. Do not use cleanup that closes the shared browser. When finished, stop and wait for me to revoke the temporary key.
 NEVER echo, print, or paste the Bearer token or poll_token into chat messages or logs.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
-		cdpURL, token, expires.UTC().Format(time.RFC3339Nano),
+		cdpURL, token, expiryLine,
 		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token)
 }

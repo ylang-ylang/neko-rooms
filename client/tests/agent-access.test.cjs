@@ -59,12 +59,15 @@ const pendingRequest = {
   user_code: 'K7M9-P2QX',
   room_name: 'stable-room',
   label: 'claude-code',
+  requested_ttl_seconds: 28800,
+  requested_sliding: true,
   created_at: '2026-01-01T00:00:00Z',
   expires_at: '2026-01-01T00:03:00Z',
 }
 const metadata = {
   key_id: 'key-5678', room_name: 'stable-room', label: 'claude-code',
-  created_at: '2026-01-01T00:00:10Z', expires_at: '2026-01-01T01:00:10Z', active_connections: 2,
+  created_at: '2026-01-01T00:00:10Z', expires_at: '2026-01-01T01:00:10Z',
+  ttl_seconds: 3600, sliding: false, active_connections: 2,
 }
 function dialog(overrides = {}, copy = async () => true, timers = {}) {
   const service = {
@@ -73,6 +76,7 @@ function dialog(overrides = {}, copy = async () => true, timers = {}) {
     approveAgentRequest: async () => ({ ...metadata }),
     denyAgentRequest: async () => undefined,
     listAgentKeys: async () => [],
+    updateAgentKey: async (_room, _keyId, payload) => ({ ...metadata, ...payload }),
     revokeAgentKey: async () => undefined,
     agentErrorMessage: error => error.message,
     ...overrides,
@@ -93,7 +97,7 @@ test('API uses management pathname, encoded stable names, Device Approval routes
       defaults,
       create: options => {
         assert.deepEqual(plain(options), { timeout: 15000 })
-        return Object.fromEntries(['get', 'post', 'delete'].map(method => [method, async (...args) => {
+        return Object.fromEntries(['get', 'post', 'patch', 'delete'].map(method => [method, async (...args) => {
           calls.push([method, ...args])
           const url = args[0]
           if (method === 'get' && url.endsWith('/prompt')) return { data: promptResponse }
@@ -101,6 +105,7 @@ test('API uses management pathname, encoded stable names, Device Approval routes
           if (method === 'post' && url.endsWith('/approve')) return { data: metadata }
           if (method === 'post' && url.endsWith('/deny')) return { data: undefined }
           if (method === 'get' && url.endsWith('/keys')) return { data: { keys: [metadata] } }
+          if (method === 'patch' && url.includes('/keys/')) return { data: { ...metadata, ...args[1] } }
           return { data: undefined }
         }]))
       },
@@ -114,19 +119,23 @@ test('API uses management pathname, encoded stable names, Device Approval routes
     assert.equal(api.createAgentKey, undefined)
     assert.deepEqual(await api.getAgentPrompt('stable /名'), promptResponse)
     assert.deepEqual(await api.listAgentRequests('stable /名'), [pendingRequest])
-    assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 3600, label: '  override  ' }), metadata)
-    assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 900, label: '   ' }), metadata)
+    assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 3600, sliding: true, label: '  override  ' }), metadata)
+    assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 900, sliding: false, label: '   ' }), metadata)
     await api.denyAgentRequest('stable /名', 'req /2')
     assert.deepEqual(await api.listAgentKeys('stable /名'), [metadata])
+    assert.deepEqual(await api.updateAgentKey('stable /名', 'key /id', { ttl_seconds: 604800, sliding: true }), { ...metadata, ttl_seconds: 604800, sliding: true })
+    assert.deepEqual(await api.updateAgentKey('stable /名', 'key /id', { sliding: false }), { ...metadata, sliding: false })
     await api.revokeAgentKey('stable /名', 'key /id')
     const base = 'http://manager.test' + pathname.replace(/\/+$/, '') + '/api/agent/rooms/stable%20%2F%E5%90%8D'
     assert.deepEqual(plain(calls), [
       ['get', base + '/prompt'],
       ['get', base + '/requests'],
-      ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 3600, label: 'override' }],
-      ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 900 }],
+      ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 3600, sliding: true, label: 'override' }],
+      ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 900, sliding: false }],
       ['post', base + '/requests/req%20%2F2/deny'],
       ['get', base + '/keys'],
+      ['patch', base + '/keys/key%20%2Fid', { ttl_seconds: 604800, sliding: true }],
+      ['patch', base + '/keys/key%20%2Fid', { sliding: false }],
       ['delete', base + '/keys/key%20%2Fid'],
     ])
     assert.deepEqual(defaults, { headers: { sentinel: 'unchanged' } })
@@ -190,7 +199,16 @@ test('dialog defaults to 1h, loads short prompt verbatim, copies cleanly, and po
     clearInterval: id => { cleared.push(id) },
   })
   assert.equal(instance.ttlSeconds, 3600)
-  assert.deepEqual(plain(instance.ttlPresets.map(preset => preset.value)), [900, 3600, 28800])
+  assert.deepEqual(plain(instance.ttlPresets.map(preset => preset.value)), [900, 3600, 28800, 86400, 604800])
+  assert.deepEqual(plain(instance.ttlOptionsFor(3600).map(preset => preset.value)), [900, 3600, 28800, 86400, 604800])
+  assert.deepEqual(plain(instance.ttlOptionsFor(1800)), [
+    { text: '15m', value: 900 },
+    { text: '30m', value: 1800 },
+    { text: '1h', value: 3600 },
+    { text: '8h', value: 28800 },
+    { text: '24h', value: 86400 },
+    { text: '7d', value: 604800 },
+  ])
 
   instance.$mount()
   await settle()
@@ -198,13 +216,16 @@ test('dialog defaults to 1h, loads short prompt verbatim, copies cleanly, and po
   assert.equal(instance.requestUrl, promptResponse.request_url)
   assert.equal(instance.requests.length, 1)
   assert.equal(instance.requests[0].user_code, 'K7M9-P2QX')
+  assert.deepEqual(plain(instance.getRequestDraft(instance.requests[0])), { ttl_seconds: 28800, sliding: true })
   assert.equal(intervals.length, 1)
   assert.equal(intervals[0].ms, 2500)
 
-  // Trigger a poll tick
+  // Owner edits draft before next 2.5s poll tick -> edit is preserved across poll!
+  instance.setRequestDraft(instance.requests[0], { ttl_seconds: 604800, sliding: false })
   intervals[0].fn()
   await settle()
   assert.equal(pollCount, 2)
+  assert.deepEqual(plain(instance.getRequestDraft(instance.requests[0])), { ttl_seconds: 604800, sliding: false })
 
   // Copy short prompt
   instance.$refs.prompt = textarea(instance.promptText)
@@ -233,7 +254,7 @@ test('unresolved clipboard permission cannot hold dialog close busy', async () =
   instance.$destroy()
 })
 
-test('approving a pending request passes ttlSeconds, removes request, and refreshes active keys', async () => {
+test('approving a pending request uses requested defaults or owner overrides, removes request, and refreshes active keys', async () => {
   const approveCalls = []
   let keyLoads = 0
   let reqLoads = 0
@@ -242,17 +263,72 @@ test('approving a pending request passes ttlSeconds, removes request, and refres
     listAgentKeys: async () => { keyLoads++; return [{ ...metadata }] },
     listAgentRequests: async () => { reqLoads++; return [] },
   })
+  // Case 1: inherit Agent's requested TTL and sliding flag
   instance.requests = [{ ...pendingRequest }]
-  instance.ttlSeconds = 28800
   await instance.ApproveRequest(pendingRequest.request_id)
   await settle()
-  assert.deepEqual(plain(approveCalls), [['stable-room', pendingRequest.request_id, { ttl_seconds: 28800 }]])
+  assert.deepEqual(plain(approveCalls), [['stable-room', pendingRequest.request_id, { ttl_seconds: 28800, sliding: true }]])
   assert.deepEqual(plain(instance.requests), [])
   assert.equal(reqLoads, 1)
   assert.equal(keyLoads, 1)
   assert.equal(instance.keys.length, 1)
   assert.equal(instance.busy, false)
+
+  // Case 2: owner overrides TTL and sliding before approving
+  const secondReq = { ...pendingRequest, request_id: 'req-override', requested_ttl_seconds: 900, requested_sliding: false }
+  instance.requests = [secondReq]
+  instance.setRequestDraft(secondReq, { ttl_seconds: 86400, sliding: true })
+  await instance.ApproveRequest(secondReq.request_id)
+  await settle()
+  assert.deepEqual(plain(approveCalls[1]), ['stable-room', 'req-override', { ttl_seconds: 86400, sliding: true }])
+  assert.equal(instance.requestDrafts['req-override'], undefined)
   instance.$destroy()
+})
+
+test('inline key updates PATCH TTL/sliding in place, ignore no-ops, and handle errors cleanly', async () => {
+  const patchCalls = []
+  const patchDeferred = deferred()
+  const updatedKey = {
+    ...metadata,
+    ttl_seconds: 604800,
+    sliding: true,
+    expires_at: '2026-01-08T00:00:10Z',
+  }
+  const instance = dialog({
+    updateAgentKey: (...args) => {
+      patchCalls.push(args)
+      return patchDeferred.promise
+    },
+  })
+  instance.keys = [{ ...metadata }]
+
+  // No-op update with identical value skips network call
+  await instance.UpdateKey(metadata.key_id, { ttl_seconds: 3600 })
+  await instance.UpdateKey(metadata.key_id, { sliding: false })
+  assert.equal(patchCalls.length, 0)
+
+  // Real update sets busy state until resolved and updates key in place
+  const promise = instance.UpdateKey(metadata.key_id, { ttl_seconds: 604800 })
+  assert.equal(instance.busy, true)
+  assert.equal(instance.updatingKeyId, metadata.key_id)
+  patchDeferred.resolve(updatedKey)
+  await promise
+  assert.deepEqual(plain(patchCalls), [['stable-room', metadata.key_id, { ttl_seconds: 604800 }]])
+  assert.deepEqual(plain(instance.keys), [updatedKey])
+  assert.equal(instance.busy, false)
+  assert.equal(instance.updateError, '')
+
+  // Failed PATCH retains existing key state and surfaces updateError
+  const failing = dialog({
+    updateAgentKey: async () => { throw new Error('HTTP 404: temporary key not found in this room') },
+  })
+  failing.keys = [{ ...metadata }]
+  await failing.UpdateKey(metadata.key_id, { sliding: true })
+  assert.equal(failing.keys[0].sliding, false)
+  assert.match(failing.updateError, /404/)
+  assert.equal(failing.busy, false)
+  instance.$destroy()
+  failing.$destroy()
 })
 
 test('denying a pending request removes it and reports errors cleanly on failure', async () => {
@@ -419,8 +495,13 @@ test('Vue templates compile; Agent dialog uses Device Approval exclusively and l
       assert.match(template, /Copy Agent instructions/)
       assert.match(template, /Pending approvals/)
       assert.match(template, /req\.user_code/)
+      assert.match(template, /req\.requested_ttl_seconds/)
+      assert.match(template, /req\.requested_sliding/)
       assert.match(template, /ApproveRequest/)
       assert.match(template, /DenyRequest/)
+      assert.match(template, /UpdateKey/)
+      assert.match(template, /key\.ttl_seconds/)
+      assert.match(template, /key\.sliding/)
       assert.doesNotMatch(template, /\{\{\s*key\.(key|prompt|cdp_url)\s*\}\}/)
       assert.match(template, /Restarting Manager invalidates all temporary keys/)
       assert.match(template, /Automatic copy failed/)

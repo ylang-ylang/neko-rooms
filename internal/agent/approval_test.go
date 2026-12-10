@@ -22,6 +22,8 @@ type createdApproval struct {
 	PollToken           string    `json:"poll_token"`
 	PollURL             string    `json:"poll_url"`
 	PollIntervalSeconds int       `json:"poll_interval_seconds"`
+	RequestedTTLSeconds int       `json:"requested_ttl_seconds"`
+	RequestedSliding    bool      `json:"requested_sliding"`
 	ExpiresAt           time.Time `json:"expires_at"`
 	Instructions        string    `json:"instructions"`
 }
@@ -88,7 +90,7 @@ func TestShortZeroSecretOwnerPrompt(t *testing.T) {
 	if len(lines) > 4 {
 		t.Fatalf("prompt should stay short (~3 lines), got %d lines:\n%s", len(lines), out.Prompt)
 	}
-	for _, mustContain := range []string{wantURL, "user_code", "stable"} {
+	for _, mustContain := range []string{wantURL, "user_code", "stable", "ttl_seconds", "900/3600/28800/86400/604800", "sliding"} {
 		if !strings.Contains(out.Prompt, mustContain) {
 			t.Errorf("short prompt missing %q:\n%s", mustContain, out.Prompt)
 		}
@@ -458,4 +460,142 @@ func TestDeviceApprovalEndToEndCDPAndRevocation(t *testing.T) {
 	assertSocketClosed(t, ws)
 	awaitUpstreamClosed(t, f)
 	h.request(t, "GET", "/rooms/stable/json/version", "", pickup.Token, http.StatusUnauthorized)
+}
+
+func TestRequestTTLSlidingInheritOverrideAndPickupSync(t *testing.T) {
+	h := newHarness(t, nil)
+
+	// Invalid ttl_seconds, sliding, and unknown fields rejected with 400 (even for nonexistent room).
+	for _, badBody := range []string{
+		`{"ttl_seconds":0}`, `{"ttl_seconds":-1}`, `{"ttl_seconds":604801}`,
+		`{"ttl_seconds":1.5}`, `{"ttl_seconds":"3600"}`, `{"ttl_seconds":null}`,
+		`{"sliding":null}`, `{"sliding":"true"}`, `{"sliding":1}`,
+		`{"unknown_field":true}`,
+	} {
+		h.request(t, "POST", "/rooms/stable/agent/requests", badBody, "", http.StatusBadRequest)
+		h.request(t, "POST", "/rooms/nonexistent-room-check/agent/requests", badBody, "", http.StatusBadRequest)
+	}
+
+	// Anti-enumeration with valid max TTL and sliding on nonexistent room returns 201 without room lookup.
+	h.rooms.mu.Lock()
+	callsBefore := len(h.rooms.calls)
+	h.rooms.mu.Unlock()
+	ghost := h.createApproval(t, "nonexistent-room-check", `{"label":"probe","ttl_seconds":604800,"sliding":true}`)
+	if ghost.RequestedTTLSeconds != 604800 || !ghost.RequestedSliding {
+		t.Fatalf("unexpected ghost requested settings: %+v", ghost)
+	}
+	h.rooms.mu.Lock()
+	callsAfter := len(h.rooms.calls)
+	h.rooms.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatal("POST /rooms/{room}/agent/requests queried room existence")
+	}
+
+	// 1. Default request (omitted ttl_seconds/sliding) -> 3600, false
+	defReq := h.createApproval(t, "stable", `{"label":"default-agent"}`)
+	if defReq.RequestedTTLSeconds != 3600 || defReq.RequestedSliding {
+		t.Fatalf("unexpected default request metadata: %+v", defReq)
+	}
+
+	// 2. Agent requests 8h + sliding=true; Owner approves with empty body -> inherits both!
+	reqInherit := h.createApproval(t, "stable", `{"label":"inherit-agent","ttl_seconds":28800,"sliding":true}`)
+	if reqInherit.RequestedTTLSeconds != 28800 || !reqInherit.RequestedSliding {
+		t.Fatalf("unexpected requested values: %+v", reqInherit)
+	}
+
+	listBody := h.request(t, "GET", "/manage/api/agent/rooms/stable/requests", "", "", http.StatusOK)
+	var listed struct {
+		Requests []PendingRequestMetadata `json:"requests"`
+	}
+	if err := json.Unmarshal(listBody, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Requests) != 2 {
+		t.Fatalf("expected 2 pending requests, got %d", len(listed.Requests))
+	}
+	foundInherit := false
+	for _, r := range listed.Requests {
+		if r.RequestID == reqInherit.RequestID {
+			foundInherit = true
+			if r.RequestedTTLSeconds != 28800 || !r.RequestedSliding {
+				t.Fatalf("pending list missing requested TTL/sliding: %+v", r)
+			}
+		}
+	}
+	if !foundInherit {
+		t.Fatalf("inherit request not in pending list: %+v", listed.Requests)
+	}
+
+	approveInheritBody := h.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+reqInherit.RequestID+"/approve", `{}`, "", http.StatusOK)
+	var inheritedKey KeyMetadata
+	if err := json.Unmarshal(approveInheritBody, &inheritedKey); err != nil {
+		t.Fatal(err)
+	}
+	if inheritedKey.TTLSeconds != 28800 || !inheritedKey.Sliding {
+		t.Fatalf("approve did not inherit requested TTL/sliding: %+v", inheritedKey)
+	}
+	if diff := inheritedKey.ExpiresAt.Sub(inheritedKey.CreatedAt); diff != 28800*time.Second {
+		t.Fatalf("unexpected inherited expiry duration: %v", diff)
+	}
+
+	// Agent polls and sees ttl_seconds, sliding, and sliding renewal mention in instructions.
+	pickupInheritBody := h.request(t, "GET", "/rooms/stable/agent/requests/"+reqInherit.RequestID, "", reqInherit.PollToken, http.StatusOK)
+	var pickupInherit struct {
+		Status       string    `json:"status"`
+		TTLSeconds   int       `json:"ttl_seconds"`
+		Sliding      bool      `json:"sliding"`
+		ExpiresAt    time.Time `json:"expires_at"`
+		Instructions string    `json:"instructions"`
+	}
+	if err := json.Unmarshal(pickupInheritBody, &pickupInherit); err != nil {
+		t.Fatal(err)
+	}
+	if pickupInherit.Status != "approved" || pickupInherit.TTLSeconds != 28800 || !pickupInherit.Sliding {
+		t.Fatalf("unexpected inherited pickup: %s", pickupInheritBody)
+	}
+	if !strings.Contains(pickupInherit.Instructions, "sliding renewal enabled") {
+		t.Fatalf("pickup instructions did not mention sliding renewal: %s", pickupInherit.Instructions)
+	}
+
+	// 3. Owner overrides Agent's requested values on approve (900, false -> 604800, true).
+	reqOverride := h.createApproval(t, "stable", `{"label":"override-agent","ttl_seconds":900,"sliding":false}`)
+	approveOverrideBody := h.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+reqOverride.RequestID+"/approve", `{"ttl_seconds":604800,"sliding":true}`, "", http.StatusOK)
+	var overriddenKey KeyMetadata
+	if err := json.Unmarshal(approveOverrideBody, &overriddenKey); err != nil {
+		t.Fatal(err)
+	}
+	if overriddenKey.TTLSeconds != 604800 || !overriddenKey.Sliding {
+		t.Fatalf("approve did not apply owner overrides: %+v", overriddenKey)
+	}
+
+	// 4. Before Agent picks up, Owner edits the active key via PATCH -> unconsumed pickup is synced!
+	patchBody := h.request(t, "PATCH", "/manage/api/agent/rooms/stable/keys/"+overriddenKey.KeyID, `{"ttl_seconds":86400,"sliding":false}`, "", http.StatusOK)
+	var patchedKey KeyMetadata
+	if err := json.Unmarshal(patchBody, &patchedKey); err != nil {
+		t.Fatal(err)
+	}
+	if patchedKey.TTLSeconds != 86400 || patchedKey.Sliding {
+		t.Fatalf("unexpected patched key: %+v", patchedKey)
+	}
+
+	pickupSyncedBody := h.request(t, "GET", "/rooms/stable/agent/requests/"+reqOverride.RequestID, "", reqOverride.PollToken, http.StatusOK)
+	var pickupSynced struct {
+		Status       string    `json:"status"`
+		TTLSeconds   int       `json:"ttl_seconds"`
+		Sliding      bool      `json:"sliding"`
+		ExpiresAt    time.Time `json:"expires_at"`
+		Instructions string    `json:"instructions"`
+	}
+	if err := json.Unmarshal(pickupSyncedBody, &pickupSynced); err != nil {
+		t.Fatal(err)
+	}
+	if pickupSynced.Status != "approved" || pickupSynced.TTLSeconds != 86400 || pickupSynced.Sliding || !pickupSynced.ExpiresAt.Equal(patchedKey.ExpiresAt) {
+		t.Fatalf("unconsumed pickup was not synced after PATCH: pickup=%+v patched=%+v", pickupSynced, patchedKey)
+	}
+	if strings.Contains(pickupSynced.Instructions, "sliding renewal enabled") || !strings.Contains(pickupSynced.Instructions, "86400s, fixed") {
+		t.Fatalf("pickup instructions were not regenerated after PATCH: %s", pickupSynced.Instructions)
+	}
+	if !strings.Contains(pickupSynced.Instructions, patchedKey.ExpiresAt.UTC().Format(time.RFC3339Nano)) {
+		t.Fatalf("pickup instructions missing updated ExpiresAt: %s", pickupSynced.Instructions)
+	}
 }

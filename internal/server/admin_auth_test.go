@@ -465,6 +465,12 @@ func TestFormOriginChecksProtectLoginLogoutAndMutations(t *testing.T) {
 	}
 	for _, headers := range []http.Header{{"Origin": {h.server.URL}}, {"Referer": {h.server.URL + "/manage/"}}} {
 		keyID, _ := h.approveAndPickupKey(t, headers, cookie)
+		res, body = h.request(t, "PATCH", h.apiURL+"/"+keyID, `{"ttl_seconds":86400,"sliding":true}`, http.Header{"Origin": {"http://evil.test"}}, cookie)
+		expectStatus(t, res, http.StatusForbidden, body)
+		res, body = h.request(t, "PATCH", h.apiURL+"/"+keyID, `{"ttl_seconds":86400,"sliding":true}`, nil, cookie)
+		expectStatus(t, res, http.StatusForbidden, body)
+		res, body = h.request(t, "PATCH", h.apiURL+"/"+keyID, `{"ttl_seconds":86400,"sliding":true}`, headers, cookie)
+		expectStatus(t, res, http.StatusOK, body)
 		res, body = h.request(t, "DELETE", h.apiURL+"/"+keyID, "", http.Header{"Origin": {"http://evil.test"}}, cookie)
 		expectStatus(t, res, http.StatusForbidden, body)
 		res, body = h.request(t, "DELETE", h.apiURL+"/"+keyID, "", headers, cookie)
@@ -509,6 +515,7 @@ func TestFormOwnerSessionAndAgentBearerStaySeparate(t *testing.T) {
 				{"GET", h.prefix + "/api/agent/rooms/stable/prompt"},
 				{"GET", h.prefix + "/api/agent/rooms/stable/requests"},
 				{"POST", h.prefix + "/api/agent/rooms/stable/requests/unknown/approve"},
+				{"PATCH", h.apiURL + "/" + keyID},
 				{"DELETE", h.apiURL + "/" + keyID},
 			} {
 				res, body := h.request(t, check.method, check.target, `{}`, http.Header{"Authorization": {"Bearer " + token}, "Origin": {h.server.URL}}, nil)

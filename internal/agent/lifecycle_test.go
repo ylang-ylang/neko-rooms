@@ -3,6 +3,7 @@ package agent
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -208,7 +209,7 @@ func TestConcurrentAcquireAttachRevokeAndShutdown(t *testing.T) {
 	// succeeds or not, a late socket must be closed exactly once, never escape.
 	for i := 0; i < 100; i++ {
 		r := newRegistry()
-		metadata, token, err := r.issue("stable", "", 1)
+		metadata, token, err := r.issue("stable", "", 1, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +289,7 @@ func (w hijackWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 func TestExpiryClosesRawClientDuringStalledUpgradeWrite(t *testing.T) {
 	r := newRegistry()
 	defer r.shutdown()
-	_, token, err := r.issue("stable", "", 1)
+	_, token, err := r.issue("stable", "", 1, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,4 +350,140 @@ func TestExpiryClosesRawClientDuringStalledUpgradeWrite(t *testing.T) {
 	if upstream.count.Load() != 1 || establishedClient.count.Load() != 1 || establishedUpstream.count.Load() != 1 {
 		t.Fatal("stalled handshake prevented closure of another established session")
 	}
+}
+
+func TestSlidingRenewalOnHTTPDiscoveryAndIdleExpiry(t *testing.T) {
+	f := newFakeChromium(t, "original")
+	h := newHarness(t, map[string]*fakeChromium{"aaaaaaaaaaaa:9223": f})
+	key := h.issue(t, "stable", `{"ttl_seconds":1,"sliding":true}`)
+	initialExpiry := key.ExpiresAt
+
+	// Repeated discovery requests keep the sliding key alive past its initial 1s expiry.
+	for i := 0; i < 4; i++ {
+		time.Sleep(350 * time.Millisecond)
+		h.request(t, "GET", "/rooms/stable/json/version", "", key.Key, http.StatusOK)
+	}
+	if !time.Now().After(initialExpiry) {
+		t.Fatal("expected test loop to run past initial expiry")
+	}
+
+	// Verify metadata reflects extended ExpiresAt.
+	listData := h.request(t, "GET", "/manage/api/agent/rooms/stable/keys", "", "", http.StatusOK)
+	var listed struct {
+		Keys []KeyMetadata `json:"keys"`
+	}
+	if err := json.Unmarshal(listData, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Keys) != 1 || !listed.Keys[0].Sliding || listed.Keys[0].TTLSeconds != 1 || !listed.Keys[0].ExpiresAt.After(initialExpiry) {
+		t.Fatalf("sliding renewal did not advance ExpiresAt: %+v (initial=%v)", listed.Keys, initialExpiry)
+	}
+
+	// Going idle for >1s expires the key.
+	time.Sleep(1200 * time.Millisecond)
+	h.request(t, "GET", "/rooms/stable/json/version", "", key.Key, http.StatusUnauthorized)
+}
+
+func TestSlidingRenewalOnActiveWebSocketAndIdleExpiry(t *testing.T) {
+	f := newFakeChromium(t, "original")
+	h := newHarness(t, map[string]*fakeChromium{"aaaaaaaaaaaa:9223": f})
+	key := h.issue(t, "stable", `{"ttl_seconds":1,"sliding":true}`)
+	initialExpiry := key.ExpiresAt
+	socket := h.socket(t, "/rooms/stable/devtools/browser/original", key.Key)
+
+	// Continuous client->upstream frames keep the WebSocket alive past initial 1s expiry.
+	for i := 0; i < 5; i++ {
+		time.Sleep(350 * time.Millisecond)
+		command(t, socket, "original")
+	}
+	if !time.Now().After(initialExpiry) {
+		t.Fatal("expected active WS traffic to pass initial expiry")
+	}
+
+	// Now go idle: socket must close after ~1s of inactivity.
+	idleStart := time.Now()
+	assertSocketClosed(t, socket)
+	awaitUpstreamClosed(t, f)
+	if elapsed := time.Since(idleStart); elapsed < 500*time.Millisecond {
+		t.Fatalf("sliding socket closed too early after going idle: %v", elapsed)
+	}
+	h.request(t, "GET", "/rooms/stable/json/version", "", key.Key, http.StatusUnauthorized)
+}
+
+func TestFixedKeyExpiresEvenUnderContinuousTraffic(t *testing.T) {
+	f := newFakeChromium(t, "original")
+	h := newHarness(t, map[string]*fakeChromium{"aaaaaaaaaaaa:9223": f})
+	key := h.issue(t, "stable", `{"ttl_seconds":1,"sliding":false}`)
+	socket := h.socket(t, "/rooms/stable/devtools/browser/original", key.Key)
+
+	// Send frames periodically; socket MUST still close at ~1s.
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	closed := false
+	for time.Now().Before(deadline) {
+		socket.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		if err := socket.WriteJSON(map[string]any{"id": 1, "method": "Target.getTargets"}); err != nil {
+			closed = true
+			break
+		}
+		socket.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		var resp map[string]any
+		if err := socket.ReadJSON(&resp); err != nil {
+			closed = true
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !closed {
+		t.Fatal("non-sliding key survived continuous WS traffic past its 1s TTL")
+	}
+	awaitUpstreamClosed(t, f)
+	h.request(t, "GET", "/rooms/stable/json/version", "", key.Key, http.StatusUnauthorized)
+}
+
+func TestPatchKeyExtendAndShortenLiveWebSocket(t *testing.T) {
+	f := newFakeChromium(t, "original")
+	h := newHarness(t, map[string]*fakeChromium{"aaaaaaaaaaaa:9223": f})
+
+	// 1. Issue a 1s key, open a WS, then extend TTL to 10s via PATCH -> survives past original 1s expiry!
+	key := h.issue(t, "stable", `{"ttl_seconds":1,"sliding":false}`)
+	origExpiry := key.ExpiresAt
+	socket := h.socket(t, "/rooms/stable/devtools/browser/original", key.Key)
+	command(t, socket, "original")
+
+	patchBody := h.request(t, "PATCH", "/manage/api/agent/rooms/stable/keys/"+key.KeyID, `{"ttl_seconds":10}`, "", http.StatusOK)
+	var updated KeyMetadata
+	if err := json.Unmarshal(patchBody, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.TTLSeconds != 10 || updated.Sliding || !updated.ExpiresAt.After(origExpiry.Add(5*time.Second)) || updated.ActiveConnections != 1 {
+		t.Fatalf("unexpected PATCH extend response: %+v", updated)
+	}
+
+	// Wait past original 1s expiry and prove the SAME open socket still works!
+	time.Sleep(1200 * time.Millisecond)
+	command(t, socket, "original")
+
+	// 2. Toggle only sliding=true -> ExpiresAt must NOT change.
+	expiryBeforeToggle := updated.ExpiresAt
+	toggleBody := h.request(t, "PATCH", "/manage/api/agent/rooms/stable/keys/"+key.KeyID, `{"sliding":true}`, "", http.StatusOK)
+	var toggled KeyMetadata
+	if err := json.Unmarshal(toggleBody, &toggled); err != nil {
+		t.Fatal(err)
+	}
+	if !toggled.Sliding || toggled.TTLSeconds != 10 || !toggled.ExpiresAt.Equal(expiryBeforeToggle) {
+		t.Fatalf("toggling sliding unexpectedly altered TTL or ExpiresAt: before=%v after=%+v", expiryBeforeToggle, toggled)
+	}
+
+	// 3. Shorten TTL to 1s and disable sliding via PATCH -> open socket closes at new ~1s expiry!
+	shortenBody := h.request(t, "PATCH", "/manage/api/agent/rooms/stable/keys/"+key.KeyID, `{"ttl_seconds":1,"sliding":false}`, "", http.StatusOK)
+	var shortened KeyMetadata
+	if err := json.Unmarshal(shortenBody, &shortened); err != nil {
+		t.Fatal(err)
+	}
+	if shortened.TTLSeconds != 1 || shortened.Sliding {
+		t.Fatalf("unexpected PATCH shorten response: %+v", shortened)
+	}
+	assertSocketClosed(t, socket)
+	awaitUpstreamClosed(t, f)
+	h.request(t, "GET", "/rooms/stable/json/version", "", key.Key, http.StatusUnauthorized)
 }

@@ -1,5 +1,5 @@
 <template>
-  <v-dialog :value="true" :persistent="busy" max-width="760px" @input="onDialogInput">
+  <v-dialog :value="true" :persistent="busy" max-width="860px" @input="onDialogInput">
     <v-card>
       <v-card-title class="headline text-break">Agent · {{ roomName }}</v-card-title>
       <v-card-text>
@@ -51,18 +51,6 @@
             <v-spacer />
             <v-btn text small :loading="requestsLoading" :disabled="busy" @click="LoadRequests(false)">Refresh</v-btn>
           </div>
-          <div class="approval-ttl-row mb-3">
-            <v-select
-              v-model="ttlSeconds"
-              :items="ttlPresets"
-              label="Lifetime when approving"
-              outlined
-              dense
-              hide-details
-              class="approval-ttl-select"
-              :disabled="busy"
-            />
-          </div>
           <v-alert v-if="requestsError" type="error" outlined dense role="alert">{{ requestsError }}</v-alert>
           <v-alert v-if="actionError" type="error" outlined dense role="alert">{{ actionError }}</v-alert>
           <div v-if="requests.length" class="pending-requests-list">
@@ -81,32 +69,57 @@
                   <div class="pending-request-meta">
                     <div class="font-weight-medium text-break">{{ req.label || '(unlabeled)' }}</div>
                     <div class="text-caption grey--text text--lighten-1">
-                      Expires {{ formatTime(req.expires_at) }}
+                      Requested: {{ formatDuration(req.requested_ttl_seconds || ttlSeconds) }} · {{ req.requested_sliding ? 'Sliding' : 'Fixed' }}
+                      · Expires {{ formatTime(req.expires_at) }}
                     </div>
                   </div>
                 </div>
-                <div class="pending-request-actions">
-                  <v-btn
-                    small
-                    color="success"
-                    :loading="actingId === req.request_id && actingType === 'approve'"
-                    :disabled="busy"
-                    :aria-label="'Approve ' + req.user_code"
-                    @click="ApproveRequest(req.request_id)"
-                  >
-                    Approve
-                  </v-btn>
-                  <v-btn
-                    small
+                <div class="pending-request-controls">
+                  <v-select
+                    :value="getRequestDraft(req).ttl_seconds"
+                    :items="ttlOptionsFor(getRequestDraft(req).ttl_seconds)"
+                    label="TTL"
                     outlined
-                    color="error"
-                    :loading="actingId === req.request_id && actingType === 'deny'"
+                    dense
+                    hide-details
+                    class="pending-ttl-select"
                     :disabled="busy"
-                    :aria-label="'Deny ' + req.user_code"
-                    @click="DenyRequest(req.request_id)"
-                  >
-                    Deny
-                  </v-btn>
+                    :aria-label="'Approval TTL for ' + req.user_code"
+                    @change="setRequestDraft(req, { ttl_seconds: $event })"
+                  />
+                  <v-switch
+                    :input-value="getRequestDraft(req).sliding"
+                    label="Sliding"
+                    dense
+                    hide-details
+                    class="pending-sliding-switch ma-0 pa-0"
+                    :disabled="busy"
+                    :aria-label="'Approval sliding renewal for ' + req.user_code"
+                    @change="setRequestDraft(req, { sliding: Boolean($event) })"
+                  />
+                  <div class="pending-request-actions">
+                    <v-btn
+                      small
+                      color="success"
+                      :loading="actingId === req.request_id && actingType === 'approve'"
+                      :disabled="busy"
+                      :aria-label="'Approve ' + req.user_code"
+                      @click="ApproveRequest(req.request_id)"
+                    >
+                      Approve
+                    </v-btn>
+                    <v-btn
+                      small
+                      outlined
+                      color="error"
+                      :loading="actingId === req.request_id && actingType === 'deny'"
+                      :disabled="busy"
+                      :aria-label="'Deny ' + req.user_code"
+                      @click="DenyRequest(req.request_id)"
+                    >
+                      Deny
+                    </v-btn>
+                  </div>
                 </div>
               </div>
             </v-sheet>
@@ -123,19 +136,52 @@
             <v-btn text small :loading="loading" :disabled="busy" @click="LoadKeys">Refresh list</v-btn>
           </div>
           <div class="text-caption mb-2">
-            Connection counts reflect the latest refresh. Revoking a key disconnects all of its connections.
+            Connection counts reflect the latest refresh. Adjust TTL or sliding renewal inline, or revoke a key to disconnect all of its sessions.
           </div>
           <v-alert v-if="listError" type="error" outlined dense role="alert">{{ listError }}</v-alert>
+          <v-alert v-if="updateError" type="error" outlined dense role="alert">{{ updateError }}</v-alert>
           <v-alert v-if="revokeError" type="error" outlined dense role="alert">{{ revokeError }}</v-alert>
           <v-progress-linear v-if="loading" indeterminate aria-label="Loading active keys" />
           <v-simple-table v-if="keys.length" dense class="agent-keys-table">
             <thead>
-              <tr><th>Label</th><th>Expires (local time)</th><th>Connections</th><th>Actions</th></tr>
+              <tr>
+                <th>Label</th>
+                <th>TTL</th>
+                <th>Sliding</th>
+                <th>Expires (local time)</th>
+                <th>Connections</th>
+                <th>Actions</th>
+              </tr>
             </thead>
             <tbody>
               <tr v-for="key in keys" :key="key.key_id">
                 <td class="text-break">{{ key.label || 'Unnamed' }}</td>
-                <td>{{ formatTime(key.expires_at) }}</td>
+                <td class="key-ttl-cell">
+                  <v-select
+                    :value="key.ttl_seconds"
+                    :items="ttlOptionsFor(key.ttl_seconds)"
+                    outlined
+                    dense
+                    hide-details
+                    class="key-ttl-select"
+                    :loading="updatingKeyId === key.key_id"
+                    :disabled="busy"
+                    :aria-label="'TTL for ' + (key.label || 'Unnamed key')"
+                    @change="UpdateKey(key.key_id, { ttl_seconds: $event })"
+                  />
+                </td>
+                <td class="key-sliding-cell">
+                  <v-switch
+                    :input-value="key.sliding"
+                    dense
+                    hide-details
+                    class="key-sliding-switch ma-0 pa-0"
+                    :disabled="busy"
+                    :aria-label="'Sliding renewal for ' + (key.label || 'Unnamed key')"
+                    @change="UpdateKey(key.key_id, { sliding: Boolean($event) })"
+                  />
+                </td>
+                <td class="text-no-wrap">{{ formatTime(key.expires_at) }}</td>
                 <td>{{ key.active_connections }}</td>
                 <td>
                   <v-btn
@@ -169,6 +215,7 @@ import { Vue, Component, Prop } from 'vue-property-decorator'
 import {
   AgentApprovalRequest,
   AgentKey,
+  UpdateAgentKeyPayload,
   agentErrorMessage,
   approveAgentRequest,
   denyAgentRequest,
@@ -176,20 +223,33 @@ import {
   listAgentKeys,
   listAgentRequests,
   revokeAgentKey,
+  updateAgentKey,
 } from '@/api/agent'
 import { copyPrompt } from '@/utils/clipboard'
 
 const POLL_INTERVAL_MS = 2500
+
+export interface TTLPresetOption {
+  text: string;
+  value: number;
+}
+
+export interface ApprovalDraft {
+  ttl_seconds: number;
+  sliding: boolean;
+}
 
 @Component
 export default class AgentAccess extends Vue {
   @Prop({ type: String, required: true }) readonly roomName!: string
 
   public ttlSeconds = 3600
-  public ttlPresets = [
-    { text: '15 minutes', value: 900 },
-    { text: '1 hour', value: 3600 },
-    { text: '8 hours', value: 28800 },
+  public ttlPresets: TTLPresetOption[] = [
+    { text: '15m', value: 900 },
+    { text: '1h', value: 3600 },
+    { text: '8h', value: 28800 },
+    { text: '24h', value: 86400 },
+    { text: '7d', value: 604800 },
   ]
   public promptText = ''
   public requestUrl = ''
@@ -198,6 +258,7 @@ export default class AgentAccess extends Vue {
   public copyStatus: 'idle' | 'copied' | 'manual' = 'idle'
 
   public requests: AgentApprovalRequest[] = []
+  public requestDrafts: Record<string, ApprovalDraft> = {}
   public requestsLoading = false
   public requestsError = ''
   public actionError = ''
@@ -206,8 +267,10 @@ export default class AgentAccess extends Vue {
 
   public keys: AgentKey[] = []
   public loading = false
+  public updatingKeyId = ''
   public revoking = ''
   public listError = ''
+  public updateError = ''
   public revokeError = ''
 
   private promptSeq = 0
@@ -217,7 +280,7 @@ export default class AgentAccess extends Vue {
   private destroyed = false
 
   get busy(): boolean {
-    return this.actingId !== '' || this.revoking !== ''
+    return this.actingId !== '' || this.updatingKeyId !== '' || this.revoking !== ''
   }
 
   onDialogInput(open: boolean): void {
@@ -227,6 +290,51 @@ export default class AgentAccess extends Vue {
   formatTime(value: string): string {
     const date = new Date(value)
     return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+  }
+
+  formatDuration(seconds: number): string {
+    if (!Number.isFinite(seconds) || seconds <= 0) return `${this.ttlSeconds}s`
+    if (seconds % 86400 === 0) return `${seconds / 86400}d`
+    if (seconds % 3600 === 0) return `${seconds / 3600}h`
+    if (seconds % 60 === 0) return `${seconds / 60}m`
+    return `${seconds}s`
+  }
+
+  ttlOptionsFor(currentTtl: number): TTLPresetOption[] {
+    if (!Number.isFinite(currentTtl) || currentTtl <= 0 || this.ttlPresets.some(p => p.value === currentTtl)) {
+      return this.ttlPresets
+    }
+    return [...this.ttlPresets, { text: this.formatDuration(currentTtl), value: currentTtl }]
+      .sort((a, b) => a.value - b.value)
+  }
+
+  getRequestDraft(req: AgentApprovalRequest): ApprovalDraft {
+    const existing = this.requestDrafts[req.request_id]
+    if (existing) return existing
+    return {
+      ttl_seconds: req.requested_ttl_seconds || this.ttlSeconds,
+      sliding: Boolean(req.requested_sliding),
+    }
+  }
+
+  setRequestDraft(req: AgentApprovalRequest, patch: Partial<ApprovalDraft>): void {
+    const current = this.getRequestDraft(req)
+    this.$set(this.requestDrafts, req.request_id, {
+      ttl_seconds: patch.ttl_seconds !== undefined ? patch.ttl_seconds : current.ttl_seconds,
+      sliding: patch.sliding !== undefined ? patch.sliding : current.sliding,
+    })
+  }
+
+  private syncRequestDrafts(items: AgentApprovalRequest[]): void {
+    const next: Record<string, ApprovalDraft> = {}
+    for (const req of items) {
+      const existing = this.requestDrafts[req.request_id]
+      next[req.request_id] = existing || {
+        ttl_seconds: req.requested_ttl_seconds || this.ttlSeconds,
+        sliding: Boolean(req.requested_sliding),
+      }
+    }
+    this.requestDrafts = next
   }
 
   async LoadPrompt(): Promise<void> {
@@ -271,6 +379,7 @@ export default class AgentAccess extends Vue {
       const items = await listAgentRequests(this.roomName)
       if (!this.destroyed && seq === this.requestsSeq) {
         this.requests = items
+        this.syncRequestDrafts(items)
         this.requestsError = ''
       }
     } catch (error) {
@@ -289,10 +398,15 @@ export default class AgentAccess extends Vue {
     this.actingId = requestId
     this.actingType = 'approve'
     this.actionError = ''
+    const req = this.requests.find(item => item.request_id === requestId)
+    const draft = this.requestDrafts[requestId]
+    const ttl = draft ? draft.ttl_seconds : (req && req.requested_ttl_seconds ? req.requested_ttl_seconds : this.ttlSeconds)
+    const sliding = draft ? draft.sliding : Boolean(req && req.requested_sliding)
     try {
-      await approveAgentRequest(this.roomName, requestId, { ttl_seconds: this.ttlSeconds })
+      await approveAgentRequest(this.roomName, requestId, { ttl_seconds: ttl, sliding })
       if (!this.destroyed) {
-        this.requests = this.requests.filter(req => req.request_id !== requestId)
+        this.requests = this.requests.filter(item => item.request_id !== requestId)
+        this.$delete(this.requestDrafts, requestId)
         void this.LoadRequests(true)
         void this.LoadKeys()
       }
@@ -317,6 +431,7 @@ export default class AgentAccess extends Vue {
       await denyAgentRequest(this.roomName, requestId)
       if (!this.destroyed) {
         this.requests = this.requests.filter(req => req.request_id !== requestId)
+        this.$delete(this.requestDrafts, requestId)
         void this.LoadRequests(true)
       }
     } catch (error) {
@@ -344,6 +459,32 @@ export default class AgentAccess extends Vue {
       }
     } finally {
       if (!this.destroyed && seq === this.keysSeq) this.loading = false
+    }
+  }
+
+  async UpdateKey(keyId: string, payload: UpdateAgentKeyPayload): Promise<void> {
+    if (this.busy) return
+    const existing = this.keys.find(key => key.key_id === keyId)
+    if (existing) {
+      const sameTtl = payload.ttl_seconds === undefined || payload.ttl_seconds === existing.ttl_seconds
+      const sameSliding = payload.sliding === undefined || payload.sliding === existing.sliding
+      if (sameTtl && sameSliding) return
+    }
+    this.updatingKeyId = keyId
+    this.updateError = ''
+    try {
+      const updated = await updateAgentKey(this.roomName, keyId, payload)
+      if (!this.destroyed) {
+        this.keysSeq++
+        this.keys = this.keys.map(key => (key.key_id === keyId ? updated : key))
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.updateError = 'Could not update key: ' + agentErrorMessage(error)
+        this.$forceUpdate()
+      }
+    } finally {
+      if (!this.destroyed) this.updatingKeyId = ''
     }
   }
 
@@ -414,18 +555,14 @@ export default class AgentAccess extends Vue {
   line-height: 1.45;
   resize: vertical;
 }
-.approval-ttl-select {
-  max-width: 240px;
-}
 .pending-request-card {
   border-color: rgba(255, 193, 7, 0.35) !important;
   background: rgba(255, 193, 7, 0.05) !important;
 }
 .pending-request-main {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  gap: 10px;
 }
 .pending-request-info {
   display: flex;
@@ -437,6 +574,20 @@ export default class AgentAccess extends Vue {
 .pending-request-meta {
   min-width: 0;
   flex: 1 1 auto;
+}
+.pending-request-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.pending-ttl-select {
+  max-width: 130px;
+  min-width: 100px;
+}
+.pending-sliding-switch {
+  flex: 0 0 auto;
 }
 .user-code-badge {
   display: inline-block;
@@ -456,22 +607,40 @@ export default class AgentAccess extends Vue {
   display: flex;
   align-items: center;
   gap: 8px;
+  margin-left: auto;
   flex-shrink: 0;
 }
+.key-ttl-cell {
+  min-width: 108px;
+  padding-top: 4px !important;
+  padding-bottom: 4px !important;
+}
+.key-ttl-select {
+  max-width: 108px;
+}
+.key-sliding-cell {
+  width: 72px;
+}
+.key-sliding-switch {
+  display: inline-flex;
+  align-items: center;
+}
 @media (max-width: 599px) {
-  .approval-ttl-select {
-    max-width: 100%;
-  }
-  .pending-request-main {
-    flex-direction: column;
-    align-items: stretch;
-  }
   .pending-request-info {
     flex-wrap: wrap;
     gap: 8px;
   }
+  .pending-request-controls {
+    align-items: center;
+    gap: 8px;
+  }
+  .pending-ttl-select {
+    max-width: 120px;
+  }
   .pending-request-actions {
+    width: 100%;
     justify-content: flex-end;
+    margin-left: 0;
     flex-wrap: wrap;
   }
   .agent-keys-table ::v-deep th,
@@ -480,6 +649,9 @@ export default class AgentAccess extends Vue {
   }
   .agent-keys-table ::v-deep td:first-child {
     min-width: 6rem;
+  }
+  .key-ttl-cell {
+    min-width: 96px;
   }
 }
 </style>

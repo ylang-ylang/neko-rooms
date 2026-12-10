@@ -414,16 +414,19 @@ func TestInvalidTTLAndIssuance(t *testing.T) {
 		t.Fatal(err)
 	}
 	approvePath := "/manage/api/agent/rooms/stable/requests/" + pending.RequestID + "/approve"
-	for _, ttl := range []string{"0", "-1", "86401", "1.5", `"3600"`, "null", "true", "9223372036854775808"} {
+	for _, ttl := range []string{"0", "-1", "604801", "1.5", `"3600"`, "null", "true", "9223372036854775808"} {
 		h.request(t, "POST", approvePath, `{"ttl_seconds":`+ttl+`}`, "", 400)
 	}
-	for _, body := range []string{"null", "[]", "{} {}", "{} trailing", `{"label":4}`} {
+	for _, sliding := range []string{"null", `"true"`, "1", "0", `{}`} {
+		h.request(t, "POST", approvePath, `{"sliding":`+sliding+`}`, "", 400)
+	}
+	for _, body := range []string{"null", "[]", "{} {}", "{} trailing", `{"label":4}`, `{"unknown":1}`} {
 		h.request(t, "POST", approvePath, body, "", 400)
 	}
 	// Empty body is valid and defaults to 3600s.
 	h.request(t, "POST", approvePath, "", "", 200)
 
-	for _, ttl := range []int{1, 86400} {
+	for _, ttl := range []int{1, 900, 3600, 28800, 86400, 604800} {
 		key := h.issue(t, "stable", fmt.Sprintf(`{"ttl_seconds":%d}`, ttl))
 		if key.ExpiresAt.Sub(key.CreatedAt) != time.Duration(ttl)*time.Second {
 			t.Fatalf("incorrect TTL for %d", ttl)
@@ -433,7 +436,61 @@ func TestInvalidTTLAndIssuance(t *testing.T) {
 	h.request(t, "GET", "/manage/api/agent/rooms/missing/requests", "", "", 404)
 	h.request(t, "POST", "/manage/api/agent/rooms/missing/requests/unknown/approve", `{}`, "", 404)
 	h.request(t, "GET", "/manage/api/agent/rooms/missing/keys", "", "", 404)
+	h.request(t, "PATCH", "/manage/api/agent/rooms/missing/keys/unknown", `{"sliding":true}`, "", 404)
 	h.manager.Shutdown()
 	h.request(t, "POST", "/rooms/stable/agent/requests", `{}`, "", 503)
 	h.request(t, "POST", approvePath, `{}`, "", 503)
+	h.request(t, "PATCH", "/manage/api/agent/rooms/stable/keys/unknown", `{"sliding":true}`, "", 503)
+}
+
+func TestUpdateKeyValidationAndNotFound(t *testing.T) {
+	h := newHarness(t, nil)
+	key := h.issue(t, "stable", `{"ttl_seconds":3600,"sliding":false}`)
+	patchPath := "/manage/api/agent/rooms/stable/keys/" + key.KeyID
+
+	for _, badBody := range []string{
+		"", "   ", "{}", "null", "[]", "{} {}", `{"ttl_seconds":3600} trailing`,
+		`{"unknown":true}`,
+		`{"ttl_seconds":0}`, `{"ttl_seconds":-5}`, `{"ttl_seconds":604801}`,
+		`{"ttl_seconds":1.5}`, `{"ttl_seconds":"3600"}`, `{"ttl_seconds":null}`,
+		`{"sliding":null}`, `{"sliding":"true"}`, `{"sliding":1}`,
+	} {
+		h.request(t, "PATCH", patchPath, badBody, "", http.StatusBadRequest)
+	}
+
+	// Wrong room or unknown key returns 404.
+	h.request(t, "PATCH", "/manage/api/agent/rooms/other/keys/"+key.KeyID, `{"sliding":true}`, "", http.StatusNotFound)
+	h.request(t, "PATCH", "/manage/api/agent/rooms/stable/keys/does-not-exist", `{"ttl_seconds":900}`, "", http.StatusNotFound)
+
+	// Valid update returns 200 with Cache-Control: no-store and updated fields.
+	req, err := http.NewRequest("PATCH", h.server.URL+patchPath, strings.NewReader(`{"ttl_seconds":604800,"sliding":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	data, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("PATCH key failed: status=%d cc=%q body=%s", res.StatusCode, res.Header.Get("Cache-Control"), data)
+	}
+	var updated KeyMetadata
+	if err := json.Unmarshal(data, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if updated.KeyID != key.KeyID || updated.TTLSeconds != 604800 || !updated.Sliding {
+		t.Fatalf("unexpected updated key metadata: %+v", updated)
+	}
+	if strings.Contains(string(data), key.Key) || strings.Contains(string(data), `"token"`) {
+		t.Fatalf("PATCH response leaked secret: %s", data)
+	}
+
+	// Revoked/expired key returns 404 on PATCH.
+	h.request(t, "DELETE", patchPath, "", "", http.StatusNoContent)
+	h.request(t, "PATCH", patchPath, `{"sliding":false}`, "", http.StatusNotFound)
 }
