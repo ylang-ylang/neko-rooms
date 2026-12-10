@@ -148,7 +148,11 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		router.With(protected).Route("/api", ApiManager.Mount)
 	} else {
 		router.With(protected).Get(auth.prefix, func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, auth.root(), http.StatusSeeOther)
+			target := auth.root()
+			if r.URL.RawQuery != "" {
+				target += "?" + r.URL.RawQuery
+			}
+			http.Redirect(w, r, target, http.StatusSeeOther)
 		})
 		router.With(protected).Route(auth.root(), func(r chi.Router) {
 			// serve protected API

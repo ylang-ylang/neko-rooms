@@ -2,7 +2,86 @@
   <div>
     <v-alert v-if="cloneSuccess" type="success" outlined dense role="status" class="text-break">{{ cloneSuccess }}</v-alert>
     <v-alert v-if="cloneRefreshError" type="warning" outlined dense role="alert">{{ cloneRefreshError }}</v-alert>
-    <v-data-table :headers="headers" :items="rooms" class="room-list elevation-1" :loading="loading"
+    <v-alert
+      v-if="visiblePendingRequests.length"
+      type="warning"
+      border="left"
+      colored-border
+      elevation="2"
+      class="pending-agent-banner mb-4"
+      role="status"
+    >
+      <div class="pending-banner-header mb-2">
+        <strong>
+          {{ visiblePendingRequests.length }} pending Agent approval {{ visiblePendingRequests.length === 1 ? 'request' : 'requests' }}
+        </strong>
+      </div>
+      <div class="pending-banner-list">
+        <div
+          v-for="req in visiblePendingRequests"
+          :key="req.request_id"
+          class="pending-banner-item"
+        >
+          <div class="pending-banner-info">
+            <span class="agent-primary-name text-break">{{ req.label || '(unnamed agent)' }}</span>
+            <v-chip x-small label outlined color="amber lighten-2" class="pending-room-chip">
+              {{ req.room_name }}
+            </v-chip>
+            <span class="room-user-code" :aria-label="'Verification code ' + req.user_code">
+              {{ req.user_code }}
+            </span>
+            <span class="text-caption grey--text text--lighten-1">
+              {{ formatDuration(req.requested_ttl_seconds) }} · {{ req.requested_sliding ? 'Sliding' : 'Fixed' }}
+              · Expires {{ formatTime(req.expires_at) }}
+            </span>
+          </div>
+          <div class="pending-banner-actions">
+            <v-btn
+              small
+              color="success"
+              :loading="actingRequestId === req.request_id && actingRequestType === 'approve'"
+              :disabled="agentBusy"
+              :aria-label="'Approve ' + req.user_code + ' for ' + req.room_name"
+              @click="ApprovePendingRequest(req)"
+            >
+              Approve
+            </v-btn>
+            <v-btn
+              small
+              outlined
+              color="error"
+              :loading="actingRequestId === req.request_id && actingRequestType === 'deny'"
+              :disabled="agentBusy"
+              :aria-label="'Deny ' + req.user_code + ' for ' + req.room_name"
+              @click="DenyPendingRequest(req)"
+            >
+              Deny
+            </v-btn>
+            <v-btn
+              small
+              text
+              color="amber lighten-2"
+              :disabled="agentBusy"
+              @click="OpenAgent(req.room_name)"
+            >
+              Review / Edit
+            </v-btn>
+          </div>
+        </div>
+      </div>
+    </v-alert>
+    <v-alert
+      v-if="agentActionError"
+      type="error"
+      outlined
+      dense
+      dismissible
+      role="alert"
+      @input="agentActionError = ''"
+    >
+      {{ agentActionError }}
+    </v-alert>
+    <v-data-table :headers="headers" :items="rooms" item-key="id" :expanded="expandedRooms" class="room-list elevation-1" :loading="loading"
       loading-text="Loading... Please wait" hide-default-footer>
       <template v-slot:[`item.url`]="{ item }">
         <v-tooltip bottom open-delay="300">
@@ -82,16 +161,165 @@
         </div>
       </template>
       <template v-slot:[`item.agent`]="{ item }">
-        <v-btn small outlined color="primary" :disabled="!item.name" @click="agentRoomName = item.name">
-          <v-icon small left>mdi-robot-outline</v-icon>Agent
+        <v-btn
+          small
+          :outlined="pendingCountForRoom(item.name) === 0"
+          :color="pendingCountForRoom(item.name) > 0 ? 'warning' : 'primary'"
+          :class="{ 'agent-btn--pending': pendingCountForRoom(item.name) > 0 }"
+          :disabled="!item.name"
+          @click="agentRoomName = item.name"
+        >
+          <v-badge
+            :value="pendingCountForRoom(item.name) > 0"
+            :content="pendingCountForRoom(item.name)"
+            color="error"
+            inline
+            class="mr-1"
+          >
+            <v-icon small :left="pendingCountForRoom(item.name) === 0">mdi-robot-outline</v-icon>
+          </v-badge>
+          Agent
+          <span
+            v-if="activeKeyCountForRoom(item.name) > 0 && pendingCountForRoom(item.name) === 0"
+            class="agent-key-count ml-1"
+          >
+            ({{ activeKeyCountForRoom(item.name) }})
+          </span>
         </v-btn>
       </template>
       <template v-slot:[`item.destroy`]="{ item }">
         <RoomActionBtn action="remove" :roomId="item.id" />
       </template>
+      <template v-slot:expanded-item="{ headers: tableHeaders, item }">
+        <td :colspan="tableHeaders.length" class="room-agent-subrow pa-0">
+          <div class="room-agent-panel">
+            <div v-if="pendingRequestsForRoom(item.name).length" class="room-agent-section">
+              <div class="room-agent-section-label room-agent-section-label--pending">
+                <v-icon x-small color="amber lighten-1" class="mr-1">mdi-bell-ring-outline</v-icon>
+                Pending Agent approvals ({{ pendingRequestsForRoom(item.name).length }})
+              </div>
+              <div
+                v-for="req in pendingRequestsForRoom(item.name)"
+                :key="req.request_id"
+                class="room-pending-item"
+              >
+                <div class="room-pending-info">
+                  <div class="agent-primary-name text-break">{{ req.label || '(unnamed agent)' }}</div>
+                  <div class="room-pending-meta">
+                    <span class="room-user-code" :aria-label="'Verification code ' + req.user_code">
+                      {{ req.user_code }}
+                    </span>
+                    <span class="text-caption grey--text text--lighten-1">
+                      Requested: {{ formatDuration(req.requested_ttl_seconds) }} · {{ req.requested_sliding ? 'Sliding' : 'Fixed' }}
+                      · Expires {{ formatTime(req.expires_at) }}
+                    </span>
+                  </div>
+                </div>
+                <div class="room-pending-actions">
+                  <v-btn
+                    small
+                    color="success"
+                    :loading="actingRequestId === req.request_id && actingRequestType === 'approve'"
+                    :disabled="agentBusy"
+                    :aria-label="'Approve ' + req.user_code"
+                    @click="ApprovePendingRequest(req)"
+                  >
+                    Approve
+                  </v-btn>
+                  <v-btn
+                    small
+                    outlined
+                    color="error"
+                    :loading="actingRequestId === req.request_id && actingRequestType === 'deny'"
+                    :disabled="agentBusy"
+                    :aria-label="'Deny ' + req.user_code"
+                    @click="DenyPendingRequest(req)"
+                  >
+                    Deny
+                  </v-btn>
+                  <v-btn
+                    small
+                    text
+                    color="amber lighten-2"
+                    :disabled="agentBusy"
+                    @click="OpenAgent(item.name)"
+                  >
+                    Review / Edit
+                  </v-btn>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="activeKeysForRoom(item.name).length" class="room-agent-section">
+              <div class="room-agent-section-label">
+                <v-icon x-small color="teal lighten-2" class="mr-1">mdi-key-variant</v-icon>
+                Active Agent keys ({{ activeKeysForRoom(item.name).length }})
+              </div>
+              <div
+                v-for="key in activeKeysForRoom(item.name)"
+                :key="key.key_id"
+                class="room-key-item"
+              >
+                <div class="room-key-info">
+                  <div class="agent-primary-name text-break">{{ key.label || 'Unnamed' }}</div>
+                  <div class="room-key-stats text-caption grey--text text--lighten-1">
+                    <span class="room-key-stat room-key-stat--accesses">
+                      {{ key.access_count || 0 }} {{ (key.access_count || 0) === 1 ? 'access' : 'accesses' }}
+                    </span>
+                    <span class="room-key-stat">
+                      {{ key.active_connections }} {{ key.active_connections === 1 ? 'connection' : 'connections' }}
+                    </span>
+                    <span class="room-key-stat">
+                      Last active: {{ key.last_used_at ? formatTime(key.last_used_at) : 'Never' }}
+                    </span>
+                    <span class="room-key-stat">
+                      Expires: {{ formatTime(key.expires_at) }}
+                    </span>
+                  </div>
+                </div>
+                <div class="room-key-controls">
+                  <v-select
+                    :value="key.ttl_seconds"
+                    :items="ttlOptionsFor(key.ttl_seconds)"
+                    outlined
+                    dense
+                    hide-details
+                    class="room-key-ttl-select"
+                    :loading="updatingKeyId === key.key_id"
+                    :disabled="agentBusy"
+                    :aria-label="'TTL for ' + (key.label || 'Unnamed key')"
+                    @change="UpdateAgentKey(key, { ttl_seconds: $event })"
+                  />
+                  <v-switch
+                    :input-value="key.sliding"
+                    label="Sliding"
+                    dense
+                    hide-details
+                    class="room-key-sliding-switch ma-0 pa-0"
+                    :disabled="agentBusy"
+                    :aria-label="'Sliding renewal for ' + (key.label || 'Unnamed key')"
+                    @change="UpdateAgentKey(key, { sliding: Boolean($event) })"
+                  />
+                  <v-btn
+                    small
+                    text
+                    color="error"
+                    :loading="revokingKeyId === key.key_id"
+                    :disabled="agentBusy"
+                    :aria-label="'Revoke ' + (key.label || 'Unnamed key')"
+                    @click="RevokeAgentKey(key)"
+                  >
+                    Revoke
+                  </v-btn>
+                </div>
+              </div>
+            </div>
+          </div>
+        </td>
+      </template>
     </v-data-table>
 
-    <AgentAccess v-if="agentRoomName" :key="agentRoomName" :roomName="agentRoomName" @close="agentRoomName = ''" />
+    <AgentAccess v-if="agentRoomName" :key="agentRoomName" :roomName="agentRoomName" @close="onAgentDialogClose" @changed="LoadAgentOverview(true)" />
 
     <v-dialog :value="!!cloneSource" :persistent="cloneLoading" max-width="480px"
       aria-labelledby="room-clone-title" @input="onCloneDialogInput">
@@ -134,14 +362,33 @@
 </template>
 
 <script lang="ts">
-import { Vue, Component, Prop } from 'vue-property-decorator'
+import { Vue, Component, Prop, Watch } from 'vue-property-decorator'
 import axios from 'axios'
 import { RoomEntry } from '@/api'
+import {
+  AgentApprovalRequest,
+  AgentKey,
+  UpdateAgentKeyPayload,
+  agentErrorMessage,
+  approveAgentRequest,
+  denyAgentRequest,
+  listAllAgentKeys,
+  listAllAgentRequests,
+  revokeAgentKey,
+  updateAgentKey,
+} from '@/api/agent'
 import { roomNameRules } from '@/utils/room-name'
 import { formatNekoImage } from '@/utils/neko-image'
 import RoomInfo from '@/components/RoomInfo.vue'
 import RoomActionBtn from '@/components/RoomActionBtn.vue'
 import AgentAccess from '@/components/AgentAccess.vue'
+
+const AGENT_POLL_INTERVAL_MS = 2500
+
+interface TTLPresetOption {
+  text: string;
+  value: number;
+}
 
 @Component({
   components: {
@@ -156,6 +403,20 @@ export default class RoomsList extends Vue {
   public dialog = false
   public roomId = ''
   public agentRoomName = ''
+  public pendingAgentRequests: AgentApprovalRequest[] = []
+  public activeAgentKeys: AgentKey[] = []
+  public agentActionError = ''
+  public actingRequestId = ''
+  public actingRequestType: '' | 'approve' | 'deny' = ''
+  public updatingKeyId = ''
+  public revokingKeyId = ''
+  public ttlPresets: TTLPresetOption[] = [
+    { text: '15m', value: 900 },
+    { text: '1h', value: 3600 },
+    { text: '8h', value: 28800 },
+    { text: '24h', value: 86400 },
+    { text: '7d', value: 604800 },
+  ]
   public roomLoading = [] as Array<string>
   public cloneSource: RoomEntry | null = null
   public cloneName = ''
@@ -167,6 +428,263 @@ export default class RoomsList extends Vue {
     (value: string) => !!value || 'Enter a new deployment name.',
     ...roomNameRules,
   ]
+
+  private agentRequestsSeq = 0
+  private agentKeysSeq = 0
+  private agentPollTimer: ReturnType<typeof setInterval> | null = null
+  private agentAuthPaused = false
+  private deepLinkConsumed = false
+  private destroyed = false
+
+  get agentBusy(): boolean {
+    return this.actingRequestId !== '' || this.updatingKeyId !== '' || this.revokingKeyId !== ''
+  }
+
+  get roomNamesSet(): Set<string> {
+    const names = new Set<string>()
+    for (const room of this.rooms) {
+      if (room && room.name) names.add(room.name)
+    }
+    return names
+  }
+
+  get visiblePendingRequests(): AgentApprovalRequest[] {
+    const names = this.roomNamesSet
+    return this.pendingAgentRequests.filter(req => names.has(req.room_name))
+  }
+
+  get expandedRooms(): RoomEntry[] {
+    return this.rooms.filter(
+      (room: RoomEntry) => Boolean(room && room.name) && (
+        this.pendingRequestsForRoom(room.name).length > 0 || this.activeKeysForRoom(room.name).length > 0
+      ),
+    )
+  }
+
+  pendingRequestsForRoom(roomName?: string): AgentApprovalRequest[] {
+    if (!roomName) return []
+    return this.pendingAgentRequests.filter(req => req.room_name === roomName)
+  }
+
+  pendingCountForRoom(roomName?: string): number {
+    return this.pendingRequestsForRoom(roomName).length
+  }
+
+  activeKeysForRoom(roomName?: string): AgentKey[] {
+    if (!roomName) return []
+    return this.activeAgentKeys.filter(key => key.room_name === roomName)
+  }
+
+  activeKeyCountForRoom(roomName?: string): number {
+    return this.activeKeysForRoom(roomName).length
+  }
+
+  OpenAgent(roomName: string): void {
+    if (!roomName) return
+    this.agentRoomName = roomName
+  }
+
+  onAgentDialogClose(): void {
+    this.agentRoomName = ''
+    void this.LoadAgentOverview(true)
+  }
+
+  formatTime(value: string): string {
+    const date = new Date(value)
+    return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
+  }
+
+  formatDuration(seconds?: number): string {
+    const value = seconds && Number.isFinite(seconds) && seconds > 0 ? seconds : 3600
+    if (value % 86400 === 0) return `${value / 86400}d`
+    if (value % 3600 === 0) return `${value / 3600}h`
+    if (value % 60 === 0) return `${value / 60}m`
+    return `${value}s`
+  }
+
+  ttlOptionsFor(currentTtl: number): TTLPresetOption[] {
+    if (!Number.isFinite(currentTtl) || currentTtl <= 0 || this.ttlPresets.some(p => p.value === currentTtl)) {
+      return this.ttlPresets
+    }
+    return [...this.ttlPresets, { text: this.formatDuration(currentTtl), value: currentTtl }]
+      .sort((a, b) => a.value - b.value)
+  }
+
+  private isUnauthorizedError(error: unknown): boolean {
+    return axios.isAxiosError(error) && error.response?.status === 401
+  }
+
+  private pauseAgentPolling(): void {
+    this.agentAuthPaused = true
+    if (this.agentPollTimer !== null) {
+      clearInterval(this.agentPollTimer)
+      this.agentPollTimer = null
+    }
+  }
+
+  async LoadAgentOverview(silent = false): Promise<void> {
+    if (this.destroyed || this.agentAuthPaused) return
+    const reqSeq = ++this.agentRequestsSeq
+    const keySeq = ++this.agentKeysSeq
+    await Promise.all([
+      listAllAgentRequests()
+        .then(items => {
+          if (!this.destroyed && reqSeq === this.agentRequestsSeq) {
+            this.pendingAgentRequests = items
+          }
+        })
+        .catch((error: unknown) => {
+          if (this.isUnauthorizedError(error)) {
+            this.pauseAgentPolling()
+          } else if (!silent && !this.destroyed && reqSeq === this.agentRequestsSeq) {
+            this.agentActionError = 'Could not load pending Agent requests: ' + agentErrorMessage(error)
+          }
+        }),
+      listAllAgentKeys()
+        .then(items => {
+          if (!this.destroyed && keySeq === this.agentKeysSeq) {
+            this.activeAgentKeys = items
+          }
+        })
+        .catch((error: unknown) => {
+          if (this.isUnauthorizedError(error)) {
+            this.pauseAgentPolling()
+          } else if (!silent && !this.destroyed && keySeq === this.agentKeysSeq) {
+            this.agentActionError = 'Could not load active Agent keys: ' + agentErrorMessage(error)
+          }
+        }),
+    ])
+  }
+
+  async ApprovePendingRequest(req: AgentApprovalRequest): Promise<void> {
+    if (this.agentBusy) return
+    this.actingRequestId = req.request_id
+    this.actingRequestType = 'approve'
+    this.agentActionError = ''
+    try {
+      await approveAgentRequest(req.room_name, req.request_id, {
+        ttl_seconds: req.requested_ttl_seconds || 3600,
+        sliding: Boolean(req.requested_sliding),
+      })
+      if (!this.destroyed) {
+        this.pendingAgentRequests = this.pendingAgentRequests.filter(item => item.request_id !== req.request_id)
+        void this.LoadAgentOverview(true)
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.agentActionError = 'Could not approve request: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed) {
+        this.actingRequestId = ''
+        this.actingRequestType = ''
+      }
+    }
+  }
+
+  async DenyPendingRequest(req: AgentApprovalRequest): Promise<void> {
+    if (this.agentBusy) return
+    this.actingRequestId = req.request_id
+    this.actingRequestType = 'deny'
+    this.agentActionError = ''
+    try {
+      await denyAgentRequest(req.room_name, req.request_id)
+      if (!this.destroyed) {
+        this.pendingAgentRequests = this.pendingAgentRequests.filter(item => item.request_id !== req.request_id)
+        void this.LoadAgentOverview(true)
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.agentActionError = 'Could not deny request: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed) {
+        this.actingRequestId = ''
+        this.actingRequestType = ''
+      }
+    }
+  }
+
+  async UpdateAgentKey(key: AgentKey, payload: UpdateAgentKeyPayload): Promise<void> {
+    if (this.agentBusy) return
+    const sameTtl = payload.ttl_seconds === undefined || payload.ttl_seconds === key.ttl_seconds
+    const sameSliding = payload.sliding === undefined || payload.sliding === key.sliding
+    if (sameTtl && sameSliding) return
+    this.updatingKeyId = key.key_id
+    this.agentActionError = ''
+    try {
+      const updated = await updateAgentKey(key.room_name, key.key_id, payload)
+      if (!this.destroyed) {
+        this.agentKeysSeq++
+        this.activeAgentKeys = this.activeAgentKeys.map(item => (item.key_id === key.key_id ? updated : item))
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.agentActionError = 'Could not update key: ' + agentErrorMessage(error)
+        this.$forceUpdate()
+      }
+    } finally {
+      if (!this.destroyed) this.updatingKeyId = ''
+    }
+  }
+
+  async RevokeAgentKey(key: AgentKey): Promise<void> {
+    if (this.agentBusy) return
+    this.revokingKeyId = key.key_id
+    this.agentActionError = ''
+    try {
+      await revokeAgentKey(key.room_name, key.key_id)
+      if (!this.destroyed) {
+        this.activeAgentKeys = this.activeAgentKeys.filter(item => item.key_id !== key.key_id)
+        void this.LoadAgentOverview(true)
+      }
+    } catch (error) {
+      if (!this.destroyed) {
+        this.agentActionError = 'Could not revoke key: ' + agentErrorMessage(error)
+      }
+    } finally {
+      if (!this.destroyed) this.revokingKeyId = ''
+    }
+  }
+
+  private tryConsumeAgentDeepLink(items: RoomEntry[]): void {
+    if (this.deepLinkConsumed || typeof window === 'undefined' || !window.location) return
+    const target = new URLSearchParams(window.location.search).get('agent')
+    if (!target) {
+      this.deepLinkConsumed = true
+      return
+    }
+    const matched = items.find(room => room && room.name === target)
+    if (matched && matched.name) {
+      this.agentRoomName = matched.name
+      this.deepLinkConsumed = true
+    }
+  }
+
+  @Watch('rooms', { immediate: true })
+  onRoomsChanged(items: RoomEntry[]): void {
+    if (Array.isArray(items) && items.length > 0) {
+      this.tryConsumeAgentDeepLink(items)
+    }
+  }
+
+  mounted(): void {
+    this.tryConsumeAgentDeepLink(this.rooms)
+    void this.LoadAgentOverview(true)
+    this.agentPollTimer = setInterval(() => {
+      if (!this.destroyed && !this.agentAuthPaused) {
+        void this.LoadAgentOverview(true)
+      }
+    }, AGENT_POLL_INTERVAL_MS)
+  }
+
+  beforeDestroy(): void {
+    this.destroyed = true
+    if (this.agentPollTimer !== null) {
+      clearInterval(this.agentPollTimer)
+      this.agentPollTimer = null
+    }
+  }
 
   OpenClone(room: RoomEntry): void {
     if (this.cloneLoading || !room.id || !room.name) return
@@ -387,5 +905,181 @@ export default class RoomsList extends Vue {
     row-gap: 4px;
     width: max-content;
   }
+}
+.pending-agent-banner {
+  background-color: rgba(255, 193, 7, 0.1) !important;
+}
+.pending-banner-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pending-banner-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 193, 7, 0.1);
+  border: 1px solid rgba(255, 193, 7, 0.35);
+}
+.pending-banner-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.pending-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.agent-primary-name {
+  font-size: 0.98rem;
+  font-weight: 700;
+  line-height: 1.3;
+}
+.agent-key-count {
+  font-size: 0.78rem;
+  opacity: 0.85;
+}
+.room-user-code {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 193, 7, 0.55);
+  background: rgba(255, 193, 7, 0.16);
+  color: #ffd54f;
+  font-family: monospace;
+  font-size: 0.9rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+.room-list ::v-deep td.room-agent-subrow {
+  background: rgba(255, 255, 255, 0.025);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1) !important;
+}
+.room-agent-panel {
+  padding: 10px 16px 12px 24px;
+  border-left: 3px solid rgba(255, 193, 7, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.room-agent-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.room-agent-section-label {
+  display: flex;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+}
+.room-agent-section-label--pending {
+  color: #ffd54f;
+  opacity: 1;
+}
+.room-pending-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 193, 7, 0.45);
+  background: rgba(255, 193, 7, 0.1);
+}
+.room-pending-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.room-pending-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.room-pending-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.room-key-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.03);
+}
+.room-key-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.room-key-stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.room-key-stat--accesses {
+  color: #80cbc4;
+  font-weight: 600;
+}
+.room-key-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.room-key-ttl-select {
+  max-width: 108px;
+  min-width: 92px;
+}
+.room-key-sliding-switch {
+  flex: 0 0 auto;
+}
+.room-list.v-data-table--mobile ::v-deep tr.v-data-table__expanded__content {
+  display: block;
+  margin-top: -12px;
+  border: 1px solid rgba(255, 193, 7, 0.35);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  overflow: hidden;
+  background-color: #1a1a1a;
+}
+.room-list.v-data-table--mobile ::v-deep td.room-agent-subrow {
+  display: block;
+  width: 100%;
+  height: auto !important;
+  border-bottom: none !important;
+}
+.room-list.v-data-table--mobile .room-agent-panel {
+  padding: 10px 12px;
 }
 </style>

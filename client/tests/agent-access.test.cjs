@@ -62,12 +62,13 @@ const pendingRequest = {
   requested_ttl_seconds: 28800,
   requested_sliding: true,
   created_at: '2026-01-01T00:00:00Z',
-  expires_at: '2026-01-01T00:03:00Z',
+  expires_at: '2026-01-01T00:10:00Z',
 }
 const metadata = {
   key_id: 'key-5678', room_name: 'stable-room', label: 'claude-code',
   created_at: '2026-01-01T00:00:10Z', expires_at: '2026-01-01T01:00:10Z',
   ttl_seconds: 3600, sliding: false, active_connections: 2,
+  access_count: 5, last_used_at: '2026-01-01T00:05:00Z',
 }
 function dialog(overrides = {}, copy = async () => true, timers = {}) {
   const service = {
@@ -117,6 +118,8 @@ test('API uses management pathname, encoded stable names, Device Approval routes
     } })
     assert.equal(interceptorInstalls, 1)
     assert.equal(api.createAgentKey, undefined)
+    assert.deepEqual(await api.listAllAgentRequests(), [pendingRequest])
+    assert.deepEqual(await api.listAllAgentKeys(), [metadata])
     assert.deepEqual(await api.getAgentPrompt('stable /名'), promptResponse)
     assert.deepEqual(await api.listAgentRequests('stable /名'), [pendingRequest])
     assert.deepEqual(await api.approveAgentRequest('stable /名', 'req /1', { ttl_seconds: 3600, sliding: true, label: '  override  ' }), metadata)
@@ -126,8 +129,11 @@ test('API uses management pathname, encoded stable names, Device Approval routes
     assert.deepEqual(await api.updateAgentKey('stable /名', 'key /id', { ttl_seconds: 604800, sliding: true }), { ...metadata, ttl_seconds: 604800, sliding: true })
     assert.deepEqual(await api.updateAgentKey('stable /名', 'key /id', { sliding: false }), { ...metadata, sliding: false })
     await api.revokeAgentKey('stable /名', 'key /id')
-    const base = 'http://manager.test' + pathname.replace(/\/+$/, '') + '/api/agent/rooms/stable%20%2F%E5%90%8D'
+    const rootApi = 'http://manager.test' + pathname.replace(/\/+$/, '') + '/api/agent'
+    const base = rootApi + '/rooms/stable%20%2F%E5%90%8D'
     assert.deepEqual(plain(calls), [
+      ['get', rootApi + '/requests'],
+      ['get', rootApi + '/keys'],
       ['get', base + '/prompt'],
       ['get', base + '/requests'],
       ['post', base + '/requests/req%20%2F1/approve', { ttl_seconds: 3600, sliding: true, label: 'override' }],
@@ -502,6 +508,8 @@ test('Vue templates compile; Agent dialog uses Device Approval exclusively and l
       assert.match(template, /UpdateKey/)
       assert.match(template, /key\.ttl_seconds/)
       assert.match(template, /key\.sliding/)
+      assert.match(template, /key\.access_count/)
+      assert.match(template, /key\.last_used_at/)
       assert.doesNotMatch(template, /\{\{\s*key\.(key|prompt|cdp_url)\s*\}\}/)
       assert.match(template, /Restarting Manager invalidates all temporary keys/)
       assert.match(template, /Automatic copy failed/)

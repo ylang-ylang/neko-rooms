@@ -15,7 +15,6 @@ const source = compiler.parseComponent(readFileSync(filename, 'utf8'))
 const config = ts.readConfigFile(resolve(root, 'tsconfig.json'), ts.sys.readFile).config
 const options = ts.convertCompilerOptionsFromJson(config.compilerOptions, root).options
 const compiled = compiler.compileToFunctions(source.template.content)
-const exportsObject = {}
 const localRequire = createRequire(filename)
 const action = Vue.extend({ props: ['action', 'roomId', 'disabled'] })
 const nameRules = {}
@@ -26,20 +25,42 @@ const nekoImageUtils = {}
 runInNewContext(ts.transpileModule(readFileSync(resolve(root, 'src/utils/neko-image.ts'), 'utf8'), {
   compilerOptions: { ...options, module: ts.ModuleKind.CommonJS },
 }).outputText, { exports: nekoImageUtils })
+const defaultAgentApi = {
+  listAllAgentRequests: async () => [],
+  listAllAgentKeys: async () => [],
+  approveAgentRequest: async () => ({}),
+  denyAgentRequest: async () => undefined,
+  updateAgentKey: async (_room, _keyId, payload) => payload,
+  revokeAgentKey: async () => undefined,
+  agentErrorMessage: error => error.message,
+}
 const mocks = {
+  '@/api/agent': defaultAgentApi,
   '@/utils/room-name': nameRules,
   '@/utils/neko-image': nekoImageUtils,
   '@/components/RoomActionBtn.vue': action,
   '@/components/RoomInfo.vue': Vue.extend({ props: ['roomId'] }),
   '@/components/AgentAccess.vue': Vue.extend({ props: ['roomName'] }),
 }
-runInNewContext(ts.transpileModule(source.script.content, {
-  compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: filename,
-}).outputText, {
-  exports: exportsObject,
-  require: name => mocks[name] || localRequire(name),
-}, { filename })
-const RoomsList = exportsObject.default
+function loadRoomsListComponent(agentOverrides = {}, globals = {}) {
+  const modExports = {}
+  const localMocks = {
+    ...mocks,
+    '@/api/agent': { ...defaultAgentApi, ...agentOverrides },
+  }
+  runInNewContext(ts.transpileModule(source.script.content, {
+    compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: filename,
+  }).outputText, {
+    exports: modExports,
+    require: name => localMocks[name] || localRequire(name),
+    URLSearchParams,
+    setInterval,
+    clearInterval,
+    ...globals,
+  }, { filename })
+  return modExports.default
+}
+const RoomsList = loadRoomsListComponent()
 Vue.filter('timeago', value => 'relative ' + value)
 const plain = value => JSON.parse(JSON.stringify(value))
 const elements = nodes => nodes.filter(node => node.tag)
@@ -414,4 +435,186 @@ test('layout rules are scoped, compact image cells cleanly and leave mux action 
   assert.doesNotMatch(style, /table-layout:\s*fixed/)
   assert.doesNotMatch(style.match(/\.room-name\s*\{([^}]*)\}/)[1], /overflow:\s*hidden/)
   assert.match(style, /\.room-profile-name\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap/s)
+})
+
+const settle = () => new Promise(resolve => setImmediate(resolve))
+
+test('RoomsList polls global pending requests and active keys, attaches sub-rows under each room, supports inline approve/deny/PATCH/revoke, and pauses on 401', async () => {
+  const pendingA = {
+    request_id: 'req-a',
+    user_code: 'ABCD-2345',
+    room_name: rooms[0].name,
+    label: 'claude: check inbox',
+    requested_ttl_seconds: 28800,
+    requested_sliding: true,
+    created_at: '2026-12-10T05:00:00Z',
+    expires_at: '2026-12-10T05:10:00Z',
+  }
+  const ghostProbe = {
+    request_id: 'req-ghost',
+    user_code: 'XXXX-9999',
+    room_name: 'nonexistent-probe-room',
+    label: 'attacker probe',
+    requested_ttl_seconds: 3600,
+    requested_sliding: false,
+    created_at: '2026-12-10T05:01:00Z',
+    expires_at: '2026-12-10T05:11:00Z',
+  }
+  const activeKeyA = {
+    key_id: 'key-a',
+    room_name: rooms[0].name,
+    label: 'codex: browse docs',
+    created_at: '2026-12-10T04:00:00Z',
+    expires_at: '2026-12-10T06:00:00Z',
+    ttl_seconds: 3600,
+    sliding: false,
+    active_connections: 1,
+    access_count: 14,
+    last_used_at: '2026-12-10T05:02:00Z',
+  }
+
+  const intervals = []
+  const cleared = []
+  const approveCalls = []
+  const denyCalls = []
+  const patchCalls = []
+  const revokeCalls = []
+  let requestsPayload = [pendingA, ghostProbe]
+  let keysPayload = [activeKeyA]
+
+  const Component = loadRoomsListComponent({
+    listAllAgentRequests: async () => requestsPayload.map(x => ({ ...x })),
+    listAllAgentKeys: async () => keysPayload.map(x => ({ ...x })),
+    approveAgentRequest: async (...args) => { approveCalls.push(args); return { ...activeKeyA } },
+    denyAgentRequest: async (...args) => { denyCalls.push(args) },
+    updateAgentKey: async (room, keyId, payload) => {
+      patchCalls.push([room, keyId, payload])
+      return { ...activeKeyA, ...payload }
+    },
+    revokeAgentKey: async (...args) => { revokeCalls.push(args) },
+  }, {
+    setInterval: (fn, ms) => { const id = { fn, ms }; intervals.push(id); return id },
+    clearInterval: id => { cleared.push(id) },
+  })
+
+  const instance = new Component({
+    ...compiled,
+    beforeCreate() { this.$store = { state: { rooms, roomsConfig: { uses_mux: true } }, dispatch: async () => ({}) } },
+  })
+  instance.$mount()
+  await settle()
+
+  assert.equal(intervals.length, 1)
+  assert.equal(intervals[0].ms, 2500)
+
+  // Ghost probe for nonexistent room is hidden from visiblePendingRequests banner
+  assert.deepEqual(plain(instance.visiblePendingRequests.map(r => r.request_id)), ['req-a'])
+  assert.deepEqual(plain(instance.expandedRooms.map(r => r.name)), [rooms[0].name])
+  assert.equal(instance.pendingCountForRoom(rooms[0].name), 1)
+  assert.equal(instance.pendingCountForRoom(rooms[1].name), 0)
+  assert.equal(instance.activeKeyCountForRoom(rooms[0].name), 1)
+
+  // Rendered tree has top pending banner AND attached expanded-item sub-row for rooms[0]
+  const rendered = elements(instance._render().children)
+  const banner = rendered.find(node => node.data?.staticClass?.includes('pending-agent-banner'))
+  assert.ok(banner, 'expected top pending alert banner')
+  assert.match(text(banner), /claude: check inbox/)
+  assert.match(text(banner), /ABCD-2345/)
+  assert.doesNotMatch(text(banner), /attacker probe/)
+
+  const dataTable = rendered.find(node => node.tag === 'v-data-table')
+  assert.equal(dataTable.data.attrs['item-key'], 'id')
+  assert.deepEqual(plain(dataTable.data.attrs.expanded.map(r => r.id)), [rooms[0].id])
+  const expanded = elements(dataTable.data.scopedSlots['expanded-item']({ headers: instance.headers, item: rooms[0] }))[0]
+  const expandedText = text(expanded)
+  assert.match(expandedText, /claude: check inbox/)
+  assert.match(expandedText, /ABCD-2345/)
+  assert.match(expandedText, /codex: browse docs/)
+  assert.match(expandedText, /14 accesses/)
+  assert.match(expandedText, /1 connection/)
+  // Pending appears before Active keys in the attached sub-row
+  assert.ok(expandedText.indexOf('claude: check inbox') < expandedText.indexOf('codex: browse docs'))
+
+  // Room row Agent button is highlighted warning when pending requests exist
+  const agentBtn = elements(dataTable.data.scopedSlots['item.agent']({ item: rooms[0] }))[0]
+  assert.equal(agentBtn.data.attrs.color, 'warning')
+  assert.equal(agentBtn.data.attrs.outlined, false)
+
+  // Inline Approve uses Agent's requested TTL + sliding
+  requestsPayload = []
+  await instance.ApprovePendingRequest(pendingA)
+  await settle()
+  assert.deepEqual(plain(approveCalls), [[rooms[0].name, 'req-a', { ttl_seconds: 28800, sliding: true }]])
+  assert.equal(instance.pendingCountForRoom(rooms[0].name), 0)
+
+  // Inline PATCH updates key TTL/sliding in place
+  await instance.UpdateAgentKey(activeKeyA, { ttl_seconds: 86400, sliding: true })
+  assert.deepEqual(plain(patchCalls), [[rooms[0].name, 'key-a', { ttl_seconds: 86400, sliding: true }]])
+  assert.equal(instance.activeAgentKeys[0].ttl_seconds, 86400)
+  assert.equal(instance.activeAgentKeys[0].sliding, true)
+
+  // Inline Deny and Revoke call the right room endpoints
+  await instance.DenyPendingRequest({ ...pendingA, request_id: 'req-deny' })
+  assert.deepEqual(plain(denyCalls), [[rooms[0].name, 'req-deny']])
+
+  keysPayload = []
+  await instance.RevokeAgentKey(activeKeyA)
+  await settle()
+  assert.deepEqual(plain(revokeCalls), [[rooms[0].name, 'key-a']])
+  assert.deepEqual(plain(instance.expandedRooms), [])
+
+  // Destroy cleans up polling timer
+  instance.$destroy()
+  assert.deepEqual(cleared, [intervals[0]])
+
+  // 401 pauses polling and clears interval
+  const authCleared = []
+  const authIntervals = []
+  let pollHits = 0
+  const UnauthComponent = loadRoomsListComponent({
+    listAllAgentRequests: async () => { pollHits++; throw { isAxiosError: true, response: { status: 401 } } },
+    listAllAgentKeys: async () => [],
+  }, {
+    setInterval: (fn, ms) => { const id = { fn, ms }; authIntervals.push(id); return id },
+    clearInterval: id => { authCleared.push(id) },
+  })
+  const unauth = new UnauthComponent({
+    ...compiled,
+    beforeCreate() { this.$store = { state: { rooms, roomsConfig: { uses_mux: true } }, dispatch: async () => ({}) } },
+  })
+  unauth.$mount()
+  await settle()
+  assert.equal(pollHits, 1)
+  assert.deepEqual(authCleared, [authIntervals[0]])
+  await unauth.LoadAgentOverview(true)
+  assert.equal(pollHits, 1)
+  unauth.$destroy()
+})
+
+test('RoomsList deep-link ?agent=<roomName> auto-opens AgentAccess once when room is loaded', async () => {
+  const Component = loadRoomsListComponent({}, {
+    window: { location: { search: '?agent=' + encodeURIComponent(rooms[1].name) } },
+    setInterval: () => ({}),
+    clearInterval: () => undefined,
+  })
+  const state = Vue.observable({ rooms: [], roomsConfig: { uses_mux: true } })
+  const instance = new Component({
+    ...compiled,
+    beforeCreate() { this.$store = { state, dispatch: async () => ({}) } },
+  })
+  instance.$mount()
+  assert.equal(instance.agentRoomName, '')
+
+  // Once rooms finish loading, ?agent=<name> opens the matching room dialog automatically
+  state.rooms = rooms
+  await settle()
+  assert.equal(instance.agentRoomName, rooms[1].name)
+
+  // Closing the dialog does not re-open it when rooms refresh again
+  instance.onAgentDialogClose()
+  assert.equal(instance.agentRoomName, '')
+  state.rooms = [...rooms]
+  await settle()
+  assert.equal(instance.agentRoomName, '')
+  instance.$destroy()
 })

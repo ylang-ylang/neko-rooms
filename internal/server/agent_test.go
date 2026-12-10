@@ -28,7 +28,7 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 	for _, prefix := range []string{"/manage", "/"} {
 		t.Run(prefix, func(t *testing.T) {
 			rooms := agentTestRooms{}
-			agentManager, err := agent.New(rooms, "http://cdp.example.test/rooms/")
+			agentManager, err := agent.New(rooms, "http://cdp.example.test/rooms/", prefix)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -38,7 +38,8 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 			}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusTeapot)
 			}), agentManager)
-			apiBase := strings.TrimSuffix(prefix, "/") + "/api/agent/rooms/stable"
+			agentAPIRoot := strings.TrimSuffix(prefix, "/") + "/api/agent"
+			apiBase := agentAPIRoot + "/rooms/stable"
 			keysAPI := apiBase + "/keys"
 			call := func(method, path, body, auth string) *httptest.ResponseRecorder {
 				r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -52,6 +53,8 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 				return w
 			}
 			for _, check := range []struct{ method, path string }{
+				{"GET", agentAPIRoot + "/requests"},
+				{"GET", agentAPIRoot + "/keys"},
 				{"GET", apiBase + "/prompt"},
 				{"GET", apiBase + "/requests"},
 				{"POST", apiBase + "/requests/unknown/approve"},
@@ -75,11 +78,20 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 				t.Fatalf("public agent request failed: %d %s", created.Code, created.Body.String())
 			}
 			var pending struct {
-				RequestID string `json:"request_id"`
-				PollToken string `json:"poll_token"`
+				RequestID   string `json:"request_id"`
+				ApprovalURL string `json:"approval_url"`
+				PollToken   string `json:"poll_token"`
 			}
 			if err := json.Unmarshal(created.Body.Bytes(), &pending); err != nil {
 				t.Fatal(err)
+			}
+			wantApprovalURL := "http://cdp.example.test" + strings.TrimSuffix(prefix, "/") + "/?agent=stable"
+			if pending.ApprovalURL != wantApprovalURL {
+				t.Fatalf("unexpected approval_url: got %q, want %q", pending.ApprovalURL, wantApprovalURL)
+			}
+			// Global requests endpoint works with native admin auth.
+			if w := call("GET", agentAPIRoot+"/requests", "", "admin"); w.Code != 200 || !strings.Contains(w.Body.String(), pending.RequestID) {
+				t.Fatalf("native admin could not list global pending requests: %d %s", w.Code, w.Body.String())
 			}
 			// Owner approves via native admin auth.
 			approved := call("POST", apiBase+"/requests/"+pending.RequestID+"/approve", `{}`, "admin")
@@ -105,6 +117,15 @@ func TestAgentManagementUsesNativeAdminAuthButPublicCDPDoesNot(t *testing.T) {
 			}
 			if w := call("GET", keysAPI, "", "Bearer "+pickup.Token); w.Code != 401 {
 				t.Fatal("temporary key bypassed native admin authentication")
+			}
+			if w := call("GET", agentAPIRoot+"/requests", "", "Bearer "+pickup.Token); w.Code != 401 {
+				t.Fatal("temporary key bypassed native admin authentication on global requests")
+			}
+			if w := call("GET", agentAPIRoot+"/keys", "", "Bearer "+pickup.Token); w.Code != 401 {
+				t.Fatal("temporary key bypassed native admin authentication on global keys")
+			}
+			if w := call("GET", agentAPIRoot+"/keys", "", "admin"); w.Code != 200 || !strings.Contains(w.Body.String(), keyMeta.KeyID) {
+				t.Fatalf("native admin could not list global keys: %d %s", w.Code, w.Body.String())
 			}
 			if w := call("PATCH", keysAPI+"/"+keyMeta.KeyID, `{"ttl_seconds":604800,"sliding":true}`, "Bearer "+pickup.Token); w.Code != 401 {
 				t.Fatal("temporary key bypassed native admin authentication on PATCH")

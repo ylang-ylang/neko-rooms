@@ -487,3 +487,95 @@ func TestPatchKeyExtendAndShortenLiveWebSocket(t *testing.T) {
 	awaitUpstreamClosed(t, f)
 	h.request(t, "GET", "/rooms/stable/json/version", "", key.Key, http.StatusUnauthorized)
 }
+
+func TestListAllKeysAccessCountAndLastUsedAt(t *testing.T) {
+	fStable := newFakeChromium(t, "stable")
+	fOther := newFakeChromium(t, "other")
+	h := newHarness(t, map[string]*fakeChromium{
+		"aaaaaaaaaaaa:9223": fStable,
+		"cccccccccccc:9223": fOther,
+	})
+
+	// Issue one fixed key in "stable" and one sliding key in "other".
+	kStable := h.issue(t, "stable", `{"ttl_seconds":3600,"sliding":false,"label":"claude: triage"}`)
+	kOther := h.issue(t, "other", `{"ttl_seconds":3600,"sliding":true,"label":"codex: scraper"}`)
+
+	// Before any CDP use: GET /manage/api/agent/keys returns both keys with access_count=0 and nil last_used_at.
+	res, err := h.client.Get(h.server.URL + "/manage/api/agent/keys")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var initial struct {
+		Keys []KeyMetadata `json:"keys"`
+	}
+	if err := json.NewDecoder(res.Body).Decode(&initial); err != nil {
+		res.Body.Close()
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET /manage/api/agent/keys failed: status=%d cc=%q", res.StatusCode, res.Header.Get("Cache-Control"))
+	}
+	if len(initial.Keys) != 2 {
+		t.Fatalf("expected 2 global active keys, got %+v", initial.Keys)
+	}
+	for _, k := range initial.Keys {
+		if k.AccessCount != 0 || k.LastUsedAt != nil {
+			t.Fatalf("expected fresh key to have access_count=0 and nil last_used_at: %+v", k)
+		}
+	}
+
+	// 1. HTTP discovery request on fixed key -> access_count becomes 1, last_used_at populated.
+	h.request(t, "GET", "/rooms/stable/json/version", "", kStable.Key, http.StatusOK)
+
+	// 2. WebSocket connect (+1) + 2 CDP commands (+2) on fixed key -> access_count becomes 4!
+	wsStable := h.socket(t, "/rooms/stable/devtools/browser/stable", kStable.Key)
+	command(t, wsStable, "stable")
+	command(t, wsStable, "stable")
+
+	// 3. WebSocket connect (+1) + 1 CDP command (+1) on sliding key -> access_count becomes 2!
+	wsOther := h.socket(t, "/rooms/other/devtools/browser/other", kOther.Key)
+	command(t, wsOther, "other")
+
+	// Verify via global endpoint GET /manage/api/agent/keys (poll briefly so WS relay touch completes).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		body := h.request(t, "GET", "/manage/api/agent/keys", "", "", http.StatusOK)
+		var listed struct {
+			Keys []KeyMetadata `json:"keys"`
+		}
+		if err := json.Unmarshal(body, &listed); err != nil {
+			t.Fatal(err)
+		}
+		byID := map[string]KeyMetadata{}
+		for _, k := range listed.Keys {
+			byID[k.KeyID] = k
+		}
+		sMeta, sOK := byID[kStable.KeyID]
+		oMeta, oOK := byID[kOther.KeyID]
+		if sOK && oOK && sMeta.AccessCount == 4 && oMeta.AccessCount == 2 &&
+			sMeta.LastUsedAt != nil && oMeta.LastUsedAt != nil &&
+			sMeta.ActiveConnections == 1 && oMeta.ActiveConnections == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected stable(count=4,conn=1) & other(count=2,conn=1) with last_used_at, got %+v", listed.Keys)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Revoking one key removes it from GET /manage/api/agent/keys immediately.
+	h.request(t, "DELETE", "/manage/api/agent/rooms/other/keys/"+kOther.KeyID, "", "", http.StatusNoContent)
+	assertSocketClosed(t, wsOther)
+	wsStable.Close()
+	afterBody := h.request(t, "GET", "/manage/api/agent/keys", "", "", http.StatusOK)
+	var after struct {
+		Keys []KeyMetadata `json:"keys"`
+	}
+	if err := json.Unmarshal(afterBody, &after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Keys) != 1 || after.Keys[0].KeyID != kStable.KeyID || after.Keys[0].AccessCount != 4 {
+		t.Fatalf("expected only stable key with access_count=4 after revoke, got %+v", after.Keys)
+	}
+}

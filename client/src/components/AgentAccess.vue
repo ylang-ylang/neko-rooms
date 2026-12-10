@@ -63,16 +63,16 @@
             >
               <div class="pending-request-main">
                 <div class="pending-request-info">
-                  <span class="user-code-badge" :aria-label="'Verification code ' + req.user_code">
-                    {{ req.user_code }}
-                  </span>
                   <div class="pending-request-meta">
-                    <div class="font-weight-medium text-break">{{ req.label || '(unlabeled)' }}</div>
+                    <div class="pending-agent-name text-break">{{ req.label || '(unnamed agent)' }}</div>
                     <div class="text-caption grey--text text--lighten-1">
                       Requested: {{ formatDuration(req.requested_ttl_seconds || ttlSeconds) }} · {{ req.requested_sliding ? 'Sliding' : 'Fixed' }}
                       · Expires {{ formatTime(req.expires_at) }}
                     </div>
                   </div>
+                  <span class="user-code-badge" :aria-label="'Verification code ' + req.user_code">
+                    {{ req.user_code }}
+                  </span>
                 </div>
                 <div class="pending-request-controls">
                   <v-select
@@ -145,17 +145,22 @@
           <v-simple-table v-if="keys.length" dense class="agent-keys-table">
             <thead>
               <tr>
-                <th>Label</th>
+                <th>Agent</th>
+                <th>Accesses</th>
+                <th>Connections</th>
+                <th>Last active</th>
                 <th>TTL</th>
                 <th>Sliding</th>
                 <th>Expires (local time)</th>
-                <th>Connections</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="key in keys" :key="key.key_id">
-                <td class="text-break">{{ key.label || 'Unnamed' }}</td>
+                <td class="text-break font-weight-bold">{{ key.label || 'Unnamed' }}</td>
+                <td class="text-no-wrap">{{ key.access_count || 0 }}</td>
+                <td class="text-no-wrap">{{ key.active_connections }}</td>
+                <td class="text-no-wrap">{{ key.last_used_at ? formatTime(key.last_used_at) : 'Never' }}</td>
                 <td class="key-ttl-cell">
                   <v-select
                     :value="key.ttl_seconds"
@@ -182,7 +187,6 @@
                   />
                 </td>
                 <td class="text-no-wrap">{{ formatTime(key.expires_at) }}</td>
-                <td>{{ key.active_connections }}</td>
                 <td>
                   <v-btn
                     small
@@ -407,6 +411,7 @@ export default class AgentAccess extends Vue {
       if (!this.destroyed) {
         this.requests = this.requests.filter(item => item.request_id !== requestId)
         this.$delete(this.requestDrafts, requestId)
+        this.$emit('changed')
         void this.LoadRequests(true)
         void this.LoadKeys()
       }
@@ -432,6 +437,7 @@ export default class AgentAccess extends Vue {
       if (!this.destroyed) {
         this.requests = this.requests.filter(req => req.request_id !== requestId)
         this.$delete(this.requestDrafts, requestId)
+        this.$emit('changed')
         void this.LoadRequests(true)
       }
     } catch (error) {
@@ -477,6 +483,7 @@ export default class AgentAccess extends Vue {
       if (!this.destroyed) {
         this.keysSeq++
         this.keys = this.keys.map(key => (key.key_id === keyId ? updated : key))
+        this.$emit('changed')
       }
     } catch (error) {
       if (!this.destroyed) {
@@ -497,6 +504,7 @@ export default class AgentAccess extends Vue {
       // DELETE completes only after the backend has closed this key's sessions.
       if (!this.destroyed) {
         this.keys = this.keys.filter(key => key.key_id !== keyId)
+        this.$emit('changed')
         void this.LoadKeys()
       }
     } catch (error) {
@@ -574,6 +582,11 @@ export default class AgentAccess extends Vue {
 .pending-request-meta {
   min-width: 0;
   flex: 1 1 auto;
+}
+.pending-agent-name {
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.3;
 }
 .pending-request-controls {
   display: flex;

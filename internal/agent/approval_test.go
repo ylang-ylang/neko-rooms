@@ -19,6 +19,7 @@ var userCodeRegex = regexp.MustCompile(`^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[
 type createdApproval struct {
 	RequestID           string    `json:"request_id"`
 	UserCode            string    `json:"user_code"`
+	ApprovalURL         string    `json:"approval_url"`
 	PollToken           string    `json:"poll_token"`
 	PollURL             string    `json:"poll_url"`
 	PollIntervalSeconds int       `json:"poll_interval_seconds"`
@@ -90,7 +91,7 @@ func TestShortZeroSecretOwnerPrompt(t *testing.T) {
 	if len(lines) > 4 {
 		t.Fatalf("prompt should stay short (~3 lines), got %d lines:\n%s", len(lines), out.Prompt)
 	}
-	for _, mustContain := range []string{wantURL, "user_code", "stable", "ttl_seconds", "900/3600/28800/86400/604800", "sliding"} {
+	for _, mustContain := range []string{wantURL, "user_code", "approval_url", "<agent-name>: <brief-task>", "stable", "ttl_seconds", "900/3600/28800/86400/604800", "sliding"} {
 		if !strings.Contains(out.Prompt, mustContain) {
 			t.Errorf("short prompt missing %q:\n%s", mustContain, out.Prompt)
 		}
@@ -149,7 +150,17 @@ func TestDeviceApprovalRequestValidationAntiEnumerationAndCaps(t *testing.T) {
 	if empty.PollIntervalSeconds != 2 || empty.PollURL != h.server.URL+"/rooms/stable/agent/requests/"+empty.RequestID {
 		t.Fatalf("unexpected poll metadata: %+v", empty)
 	}
-	if !strings.Contains(empty.Instructions, empty.UserCode) || !strings.Contains(empty.Instructions, empty.PollURL) || !strings.Contains(empty.Instructions, "NEVER share poll_token") {
+	wantApprovalURL := h.server.URL + "/manage/?agent=stable"
+	if empty.ApprovalURL != wantApprovalURL {
+		t.Fatalf("unexpected approval_url: got %q, want %q", empty.ApprovalURL, wantApprovalURL)
+	}
+	if defaultRequestTTL != 10*time.Minute {
+		t.Fatalf("expected defaultRequestTTL == 10m, got %v", defaultRequestTTL)
+	}
+	if !empty.ExpiresAt.Equal(now.Add(10 * time.Minute)) {
+		t.Fatalf("expected expires_at = created_at + 10m (%v), got %v", now.Add(10*time.Minute), empty.ExpiresAt)
+	}
+	if !strings.Contains(empty.Instructions, empty.UserCode) || !strings.Contains(empty.Instructions, wantApprovalURL) || !strings.Contains(empty.Instructions, empty.PollURL) || !strings.Contains(empty.Instructions, "NEVER share poll_token") {
 		t.Fatalf("request instructions incomplete: %s", empty.Instructions)
 	}
 	// Verify poll_token stored only as sha256 hash.
@@ -597,5 +608,76 @@ func TestRequestTTLSlidingInheritOverrideAndPickupSync(t *testing.T) {
 	}
 	if !strings.Contains(pickupSynced.Instructions, patchedKey.ExpiresAt.UTC().Format(time.RFC3339Nano)) {
 		t.Fatalf("pickup instructions missing updated ExpiresAt: %s", pickupSynced.Instructions)
+	}
+}
+
+func TestListAllPendingRequestsAcrossRoomsAndPruning(t *testing.T) {
+	h := newHarness(t, nil)
+	var mu sync.Mutex
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	h.manager.approvals.now = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+
+	first := h.createApproval(t, "stable", `{"label":"codex: check inbox"}`)
+	mu.Lock()
+	now = now.Add(2 * time.Minute)
+	mu.Unlock()
+	second := h.createApproval(t, "other", `{"label":"claude: review PR","ttl_seconds":28800,"sliding":true}`)
+
+	// GET /manage/api/agent/requests returns both sorted by CreatedAt asc with Cache-Control: no-store and no poll_token.
+	req, err := http.NewRequest("GET", h.server.URL+"/manage/api/agent/requests", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(res.Body)
+	res.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("GET /manage/api/agent/requests failed: status=%d cc=%q body=%s", res.StatusCode, res.Header.Get("Cache-Control"), body)
+	}
+	if strings.Contains(string(body), first.PollToken) || strings.Contains(string(body), second.PollToken) || strings.Contains(string(body), "poll_token") {
+		t.Fatalf("global pending list leaked poll_token: %s", body)
+	}
+	var listed struct {
+		Requests []PendingRequestMetadata `json:"requests"`
+	}
+	if err := json.Unmarshal(body, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed.Requests) != 2 {
+		t.Fatalf("expected 2 global pending requests, got %d: %s", len(listed.Requests), body)
+	}
+	if listed.Requests[0].RequestID != first.RequestID || listed.Requests[0].RoomName != "stable" || listed.Requests[0].Label != "codex: check inbox" {
+		t.Fatalf("unexpected first global pending request: %+v", listed.Requests[0])
+	}
+	if diff := listed.Requests[0].ExpiresAt.Sub(listed.Requests[0].CreatedAt); diff != 10*time.Minute {
+		t.Fatalf("expected 10m pending TTL, got %v", diff)
+	}
+	if listed.Requests[1].RequestID != second.RequestID || listed.Requests[1].RoomName != "other" || listed.Requests[1].RequestedTTLSeconds != 28800 || !listed.Requests[1].RequestedSliding {
+		t.Fatalf("unexpected second global pending request: %+v", listed.Requests[1])
+	}
+
+	// Advance clock by 8m30s (total 10m30s since first, 8m30s since second): first expires and is pruned, second remains!
+	mu.Lock()
+	now = now.Add(8*time.Minute + 30*time.Second)
+	mu.Unlock()
+	afterBody := h.request(t, "GET", "/manage/api/agent/requests", "", "", http.StatusOK)
+	var after struct {
+		Requests []PendingRequestMetadata `json:"requests"`
+	}
+	if err := json.Unmarshal(afterBody, &after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Requests) != 1 || after.Requests[0].RequestID != second.RequestID {
+		t.Fatalf("expected only second request to remain after 10m expiry of first, got %+v", after.Requests)
 	}
 }

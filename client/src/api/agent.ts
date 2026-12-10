@@ -11,6 +11,8 @@ export interface AgentKey {
   ttl_seconds: number;
   sliding: boolean;
   active_connections: number;
+  access_count: number;
+  last_used_at?: string;
 }
 
 export interface AgentPrompt {
@@ -47,6 +49,16 @@ installManagerAuthInterceptor(api)
 
 function roomAgentBaseUrl(roomName: string): string {
   return `${managerBasePath}/api/agent/rooms/${encodeURIComponent(roomName)}`
+}
+
+export async function listAllAgentRequests(): Promise<AgentApprovalRequest[]> {
+  const response = await api.get<{ requests: AgentApprovalRequest[] }>(`${managerBasePath}/api/agent/requests`)
+  return response.data.requests
+}
+
+export async function listAllAgentKeys(): Promise<AgentKey[]> {
+  const response = await api.get<{ keys: AgentKey[] }>(`${managerBasePath}/api/agent/keys`)
+  return response.data.keys
 }
 
 export async function getAgentPrompt(roomName: string): Promise<AgentPrompt> {

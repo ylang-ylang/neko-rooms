@@ -127,7 +127,7 @@ func newHarness(t *testing.T, upstreams map[string]*fakeChromium) *harness {
 		"stable": {Name: "stable", ID: "aaaaaaaaaaaa", Running: true},
 		"other":  {Name: "other", ID: "cccccccccccc", Running: true},
 	}}
-	manager, err := New(rooms, "")
+	manager, err := New(rooms, "", "/manage")
 	if err != nil {
 		t.Fatal(err)
 	}

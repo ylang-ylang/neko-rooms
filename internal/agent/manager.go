@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -27,15 +28,16 @@ type roomLookup interface {
 }
 
 type Manager struct {
-	rooms     roomLookup
-	registry  *registry
-	approvals *approvalStore
-	publicURL *url.URL
-	transport *http.Transport
-	dialer    websocket.Dialer
+	rooms       roomLookup
+	registry    *registry
+	approvals   *approvalStore
+	publicURL   *url.URL
+	adminPrefix string
+	transport   *http.Transport
+	dialer      websocket.Dialer
 }
 
-func New(rooms roomLookup, publicURL string) (*Manager, error) {
+func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manager, error) {
 	var base *url.URL
 	if publicURL != "" {
 		var err error
@@ -46,12 +48,18 @@ func New(rooms roomLookup, publicURL string) (*Manager, error) {
 		base.Path = strings.TrimRight(base.Path, "/") + "/"
 		base.RawPath = ""
 	}
+	rawPrefix := "/"
+	if len(adminPathPrefix) > 0 && adminPathPrefix[0] != "" {
+		rawPrefix = adminPathPrefix[0]
+	}
+	cleanPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawPrefix)), "/")
 	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	return &Manager{
-		rooms:     rooms,
-		registry:  newRegistry(),
-		approvals: newApprovalStore(),
-		publicURL: base,
+		rooms:       rooms,
+		registry:    newRegistry(),
+		approvals:   newApprovalStore(),
+		publicURL:   base,
+		adminPrefix: cleanPrefix,
 		transport: &http.Transport{
 			DialContext:           dial,
 			ResponseHeaderTimeout: 10 * time.Second,
@@ -63,17 +71,21 @@ func New(rooms roomLookup, publicURL string) (*Manager, error) {
 
 // Mount is called only from the existing, admin-protected API mount.
 func (m *Manager) Mount(r chi.Router) {
-	r.Route("/agent/rooms/{roomName}", func(r chi.Router) {
-		r.Get("/prompt", m.getPrompt)
-		r.Route("/requests", func(r chi.Router) {
-			r.Get("/", m.listRequests)
-			r.Post("/{requestID}/approve", m.approveRequest)
-			r.Post("/{requestID}/deny", m.denyRequest)
-		})
-		r.Route("/keys", func(r chi.Router) {
-			r.Get("/", m.listKeys)
-			r.Patch("/{keyID}", m.updateKey)
-			r.Delete("/{keyID}", m.revokeKey)
+	r.Route("/agent", func(r chi.Router) {
+		r.Get("/requests", m.listAllRequests)
+		r.Get("/keys", m.listAllKeys)
+		r.Route("/rooms/{roomName}", func(r chi.Router) {
+			r.Get("/prompt", m.getPrompt)
+			r.Route("/requests", func(r chi.Router) {
+				r.Get("/", m.listRequests)
+				r.Post("/{requestID}/approve", m.approveRequest)
+				r.Post("/{requestID}/deny", m.denyRequest)
+			})
+			r.Route("/keys", func(r chi.Router) {
+				r.Get("/", m.listKeys)
+				r.Patch("/{keyID}", m.updateKey)
+				r.Delete("/{keyID}", m.revokeKey)
+			})
 		})
 	})
 }
@@ -104,6 +116,18 @@ func (m *Manager) getPrompt(w http.ResponseWriter, r *http.Request) {
 		RequestURL: requestURL,
 		Prompt:     shortDevicePrompt(room, requestURL),
 	})
+}
+
+func (m *Manager) listAllRequests(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, struct {
+		Requests []PendingRequestMetadata `json:"requests"`
+	}{Requests: m.approvals.listAllPending()})
+}
+
+func (m *Manager) listAllKeys(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, struct {
+		Keys []KeyMetadata `json:"keys"`
+	}{Keys: m.registry.listAll()})
 }
 
 func (m *Manager) listRequests(w http.ResponseWriter, r *http.Request) {
@@ -300,6 +324,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	approvalLink := m.approvalURLFromRoomBase(base, room)
 	meta, pollToken, retryAfter, err := m.approvals.create(room, label, requestedTTL, requestedSliding)
 	if err != nil {
 		if errors.Is(err, errTooManyRequests) {
@@ -314,6 +339,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, struct {
 		RequestID           string    `json:"request_id"`
 		UserCode            string    `json:"user_code"`
+		ApprovalURL         string    `json:"approval_url"`
 		PollToken           string    `json:"poll_token"`
 		PollURL             string    `json:"poll_url"`
 		PollIntervalSeconds int       `json:"poll_interval_seconds"`
@@ -324,13 +350,14 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	}{
 		RequestID:           meta.RequestID,
 		UserCode:            meta.UserCode,
+		ApprovalURL:         approvalLink,
 		PollToken:           pollToken,
 		PollURL:             pollURL,
 		PollIntervalSeconds: pollIntervalSeconds,
 		RequestedTTLSeconds: meta.RequestedTTLSeconds,
 		RequestedSliding:    meta.RequestedSliding,
 		ExpiresAt:           meta.ExpiresAt,
-		Instructions:        requestPollingInstructions(room, meta.UserCode, pollURL, pollToken),
+		Instructions:        requestPollingInstructions(room, meta.UserCode, approvalLink, pollURL, pollToken),
 	})
 }
 
@@ -556,6 +583,20 @@ func (m *Manager) roomURL(r *http.Request, room string) (*url.URL, error) {
 	}
 	base.Path += room + "/"
 	return &base, nil
+}
+
+func (m *Manager) approvalURLFromRoomBase(roomBase *url.URL, room string) string {
+	sitePrefix := ""
+	if m.publicURL != nil && strings.HasSuffix(m.publicURL.Path, "/rooms/") {
+		sitePrefix = strings.TrimSuffix(m.publicURL.Path, "/rooms/")
+	}
+	u := url.URL{
+		Scheme:   roomBase.Scheme,
+		Host:     roomBase.Host,
+		Path:     sitePrefix + m.adminPrefix + "/",
+		RawQuery: url.Values{"agent": {room}}.Encode(),
+	}
+	return u.String()
 }
 
 func firstHeader(value string) string {

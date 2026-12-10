@@ -56,3 +56,57 @@ func TestInvalidPublicURLFailsExplicitly(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalURLMatchesPublicPrefixAndAdminPrefix(t *testing.T) {
+	for _, test := range []struct {
+		name, configured, adminPrefix, proto, host, room, want string
+	}{
+		{
+			name: "forwarded https with /manage",
+			adminPrefix: "/manage", proto: "https", host: "neko.cn.csylang.uk", room: "ylangs",
+			want: "https://neko.cn.csylang.uk/manage/?agent=ylangs",
+		},
+		{
+			name: "lan http with /manage/",
+			adminPrefix: "/manage/", proto: "http", host: "192.168.202.11:22222", room: "work",
+			want: "http://192.168.202.11:22222/manage/?agent=work",
+		},
+		{
+			name: "root admin prefix",
+			adminPrefix: "/", proto: "https", host: "neko.example", room: "stable",
+			want: "https://neko.example/?agent=stable",
+		},
+		{
+			name: "configured proxy prefix with /manage",
+			configured: "https://cdp.example.test/cdp/rooms", adminPrefix: "/manage", room: "my.room-1",
+			want: "https://cdp.example.test/cdp/manage/?agent=my.room-1",
+		},
+		{
+			name: "configured /rooms/ with nested admin prefix",
+			configured: "https://cdp.example.test/rooms/", adminPrefix: "/nested/owner", room: "stable",
+			want: "https://cdp.example.test/nested/owner/?agent=stable",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager, err := New(nil, test.configured, test.adminPrefix)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer manager.Shutdown()
+			r := httptest.NewRequest("POST", "http://internal.example/rooms/"+test.room+"/agent/requests", nil)
+			if test.proto != "" {
+				r.Header.Set("X-Forwarded-Proto", test.proto)
+			}
+			if test.host != "" {
+				r.Header.Set("X-Forwarded-Host", test.host)
+			}
+			base, err := manager.roomURL(r, test.room)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := manager.approvalURLFromRoomBase(base, test.room); got != test.want {
+				t.Fatalf("approvalURL = %q, want %q", got, test.want)
+			}
+		})
+	}
+}

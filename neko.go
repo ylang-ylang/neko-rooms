@@ -147,7 +147,7 @@ func (main *MainCtx) Start() {
 		main.Configs.Room.NekoImages,
 	)
 
-	main.agentManager, err = agent.New(main.roomManager, main.Configs.Server.AgentPublicURL)
+	main.agentManager, err = agent.New(main.roomManager, main.Configs.Server.AgentPublicURL, main.Configs.Server.Admin.PathPrefix)
 	if err != nil {
 		main.logger.Panic().Err(err).Msg("invalid Agent CDP configuration")
 	}

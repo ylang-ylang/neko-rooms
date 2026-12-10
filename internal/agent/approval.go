@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	defaultRequestTTL   = 3 * time.Minute
+	defaultRequestTTL   = 10 * time.Minute
 	maxPickupTTL        = 2 * time.Minute
 	terminalRetention   = 5 * time.Minute
 	pollIntervalSeconds = 2
@@ -261,6 +261,37 @@ func (s *approvalStore) listPending(roomName string) []PendingRequestMetadata {
 			return pending[i].CreatedAt.After(pending[j].CreatedAt)
 		}
 		return pending[i].RequestID > pending[j].RequestID
+	})
+	return pending
+}
+
+func (s *approvalStore) listAllPending() []PendingRequestMetadata {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	s.pruneLocked(now)
+
+	pending := make([]PendingRequestMetadata, 0)
+	for _, rec := range s.records {
+		if rec.status != requestStatusPending {
+			continue
+		}
+		pending = append(pending, PendingRequestMetadata{
+			RequestID:           rec.id,
+			UserCode:            rec.userCode,
+			RoomName:            rec.roomName,
+			Label:               rec.label,
+			RequestedTTLSeconds: rec.requestedTTLSeconds,
+			RequestedSliding:    rec.requestedSliding,
+			CreatedAt:           rec.createdAt,
+			ExpiresAt:           rec.expiresAt,
+		})
+	}
+	sort.Slice(pending, func(i, j int) bool {
+		if !pending[i].CreatedAt.Equal(pending[j].CreatedAt) {
+			return pending[i].CreatedAt.Before(pending[j].CreatedAt)
+		}
+		return pending[i].RequestID < pending[j].RequestID
 	})
 	return pending
 }
@@ -572,20 +603,23 @@ func (s *approvalStore) pruneLocked(now time.Time) {
 func shortDevicePrompt(roomName, requestURL string) string {
 	return fmt.Sprintf(
 		"Connect to my Neko browser room %q (no key in chat):\n"+
-			"1. Run: curl -sS -X POST %s -H 'Content-Type: application/json' -d '{\"label\":\"<your-name>\"}'\n"+
-			"   Optional JSON fields: \"ttl_seconds\" (900/3600/28800/86400/604800, default 3600), \"sliding\" (true/false, default false).\n"+
-			"2. Send me ONLY the user_code to approve in Neko (never share poll_token or bearer token), then follow the returned instructions.",
+			"1. Run: curl -sS -X POST %s -H 'Content-Type: application/json' -d '{\"label\":\"<agent-name>: <brief-task>\"}'\n"+
+			"   Set a clear \"label\" (who you are + task). Optional: \"ttl_seconds\" (900/3600/28800/86400/604800, default 3600), \"sliding\" (true/false, default false).\n"+
+			"2. Send me ONLY the user_code and approval_url to approve in Neko (never share poll_token or bearer token), then follow the returned instructions.",
 		roomName, requestURL,
 	)
 }
 
-func requestPollingInstructions(roomName, userCode, pollURL, pollToken string) string {
+func requestPollingInstructions(roomName, userCode, approvalURL, pollURL, pollToken string) string {
 	return fmt.Sprintf(`Approval required for Neko room %q.
-1. Send the user ONLY this verification code: %s
+1. Send the user ONLY this verification code and approval link:
+   Verification code: %s
+   Approval link: %s
+   Tell the user to open the link (or open the room's Agent button in Neko Manager) and approve code %s.
    NEVER share poll_token, Authorization headers, or any received bearer token in chat or logs.
 2. Poll GET %s every %d seconds with header:
    Authorization: Bearer %s
 3. Keep polling while status is "pending". Stop on "approved" (HTTP 200), "denied" (HTTP 200), or HTTP 410 (expired/consumed).
 4. When "approved", save the one-time response locally (it cannot be retrieved a second time) and follow the returned CDP instructions.`,
-		roomName, userCode, pollURL, pollIntervalSeconds, pollToken)
+		roomName, userCode, approvalURL, userCode, pollURL, pollIntervalSeconds, pollToken)
 }

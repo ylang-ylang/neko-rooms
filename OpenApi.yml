@@ -291,6 +291,48 @@ paths:
                 $ref: '#/components/schemas/RoomsConfig'
         '500':
           description: Internal server error
+  /api/agent/requests:
+    get:
+      tags:
+        - agent
+      summary: List pending Agent Device Approval requests across all rooms
+      operationId: agentRequestsListAll
+      responses:
+        '200':
+          description: Pending Agent approval requests across all rooms (sorted by creation time ascending, never containing poll tokens)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [requests]
+                properties:
+                  requests:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgentApprovalRequest'
+        '401':
+          description: Management authentication required
+  /api/agent/keys:
+    get:
+      tags:
+        - agent
+      summary: List active Agent CDP keys across all rooms
+      operationId: agentKeysListAll
+      responses:
+        '200':
+          description: Active Agent key metadata across all rooms (never containing raw tokens)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgentKey'
+        '401':
+          description: Management authentication required
   /api/agent/rooms/{roomName}/prompt:
     parameters:
       - in: path
@@ -1101,7 +1143,7 @@ components:
           description: Enable or disable sliding renewal on active CDP traffic
     AgentKey:
       type: object
-      required: [key_id, room_name, label, created_at, expires_at, ttl_seconds, sliding, active_connections]
+      required: [key_id, room_name, label, created_at, expires_at, ttl_seconds, sliding, active_connections, access_count]
       properties:
         key_id:
           type: string
@@ -1124,6 +1166,12 @@ components:
         active_connections:
           type: integer
           minimum: 0
+        access_count:
+          type: integer
+          minimum: 0
+        last_used_at:
+          type: string
+          format: date-time
     RoomsConfig:
       type: object
       properties:

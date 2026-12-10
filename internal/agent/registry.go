@@ -30,14 +30,16 @@ var (
 
 // KeyMetadata deliberately contains neither the token nor its hash.
 type KeyMetadata struct {
-	KeyID             string    `json:"key_id"`
-	RoomName          string    `json:"room_name"`
-	Label             string    `json:"label"`
-	CreatedAt         time.Time `json:"created_at"`
-	ExpiresAt         time.Time `json:"expires_at"`
-	TTLSeconds        int       `json:"ttl_seconds"`
-	Sliding           bool      `json:"sliding"`
-	ActiveConnections int       `json:"active_connections"`
+	KeyID             string     `json:"key_id"`
+	RoomName          string     `json:"room_name"`
+	Label             string     `json:"label"`
+	CreatedAt         time.Time  `json:"created_at"`
+	ExpiresAt         time.Time  `json:"expires_at"`
+	TTLSeconds        int        `json:"ttl_seconds"`
+	Sliding           bool       `json:"sliding"`
+	ActiveConnections int        `json:"active_connections"`
+	AccessCount       uint64     `json:"access_count"`
+	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
 }
 
 type keyRecord struct {
@@ -132,6 +134,9 @@ func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord,
 	if record.metadata.RoomName != room {
 		return nil, nil, errWrongRoom
 	}
+	usedAt := now
+	record.metadata.AccessCount++
+	record.metadata.LastUsedAt = &usedAt
 	if record.metadata.Sliding {
 		record.metadata.ExpiresAt = now.Add(time.Duration(record.metadata.TTLSeconds) * time.Second)
 		record.lastRenewed = now
@@ -143,8 +148,9 @@ func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord,
 	return record, s, nil
 }
 
-// touch extends a sliding key's expiry on active client-to-upstream WebSocket
-// traffic, throttled so high-frequency frames do not spam timer resets.
+// touch records active client-to-upstream WebSocket CDP message activity and,
+// for sliding keys, extends expiry with throttling so high-frequency frames do
+// not spam timer resets.
 func (r *registry) touch(record *keyRecord) {
 	if record == nil {
 		return
@@ -154,12 +160,15 @@ func (r *registry) touch(record *keyRecord) {
 	if r.closed || r.byID[record.metadata.KeyID] != record {
 		return
 	}
-	if !record.metadata.Sliding {
-		return
-	}
 	now := time.Now().UTC()
 	if !now.Before(record.metadata.ExpiresAt) {
 		r.invalidateLocked(record)
+		return
+	}
+	usedAt := now
+	record.metadata.AccessCount++
+	record.metadata.LastUsedAt = &usedAt
+	if !record.metadata.Sliding {
 		return
 	}
 	ttl := time.Duration(record.metadata.TTLSeconds) * time.Second
@@ -203,6 +212,10 @@ func (r *registry) update(room, keyID string, ttlSeconds *int, sliding *bool) (K
 			record.lastRenewed = time.Time{}
 		}
 	}
+	return snapshotMetadataLocked(record), nil
+}
+
+func snapshotMetadataLocked(record *keyRecord) KeyMetadata {
 	metadata := record.metadata
 	for s := range record.sessions {
 		s.mu.Lock()
@@ -211,7 +224,7 @@ func (r *registry) update(room, keyID string, ttlSeconds *int, sliding *bool) (K
 		}
 		s.mu.Unlock()
 	}
-	return metadata, nil
+	return metadata
 }
 
 func (r *registry) release(record *keyRecord, s *session) {
@@ -224,27 +237,44 @@ func (r *registry) release(record *keyRecord, s *session) {
 func (r *registry) list(room string) []KeyMetadata {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	now := time.Now().UTC()
 	keys := make([]KeyMetadata, 0)
 	for _, record := range r.byID {
-		if !time.Now().Before(record.metadata.ExpiresAt) {
+		if !now.Before(record.metadata.ExpiresAt) {
 			r.invalidateLocked(record)
 			continue
 		}
 		if record.metadata.RoomName != room {
 			continue
 		}
-		metadata := record.metadata
-		for s := range record.sessions {
-			s.mu.Lock()
-			if !s.closed && s.client != nil {
-				metadata.ActiveConnections++
-			}
-			s.mu.Unlock()
-		}
-		keys = append(keys, metadata)
+		keys = append(keys, snapshotMetadataLocked(record))
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		return keys[i].CreatedAt.Before(keys[j].CreatedAt)
+		if !keys[i].CreatedAt.Equal(keys[j].CreatedAt) {
+			return keys[i].CreatedAt.Before(keys[j].CreatedAt)
+		}
+		return keys[i].KeyID < keys[j].KeyID
+	})
+	return keys
+}
+
+func (r *registry) listAll() []KeyMetadata {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now().UTC()
+	keys := make([]KeyMetadata, 0, len(r.byID))
+	for _, record := range r.byID {
+		if !now.Before(record.metadata.ExpiresAt) {
+			r.invalidateLocked(record)
+			continue
+		}
+		keys = append(keys, snapshotMetadataLocked(record))
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if !keys[i].CreatedAt.Equal(keys[j].CreatedAt) {
+			return keys[i].CreatedAt.Before(keys[j].CreatedAt)
+		}
+		return keys[i].KeyID < keys[j].KeyID
 	})
 	return keys
 }

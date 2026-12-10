@@ -339,7 +339,7 @@ func (a *adminAuth) login(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet {
 		if a.sessionValid(r) {
-			http.Redirect(w, r, a.root(), http.StatusSeeOther)
+			http.Redirect(w, r, a.safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
 			return
 		}
 		a.loginPage(w, http.StatusOK, "", "", a.safeNext(r.URL.Query().Get("next")))

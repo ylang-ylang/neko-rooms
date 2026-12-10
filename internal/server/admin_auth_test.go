@@ -493,12 +493,19 @@ func TestFormSafeNextOnNativePost(t *testing.T) {
 					t.Errorf("unsafe next %q redirected to %q, want manager root %q", next, got, root)
 				}
 			}
-			for _, next := range []string{root, root + "index.html?tab=rooms#view"} {
+			for _, next := range []string{root, root + "?agent=stable", root + "index.html?tab=rooms#view"} {
 				res, body := h.request(t, "POST", h.loginURL, url.Values{"username": {testOwner}, "password": {testPassword}, "next": {next}}.Encode(), http.Header{"Origin": {h.server.URL}, "Content-Type": {"application/x-www-form-urlencoded"}}, nil)
 				expectStatus(t, res, http.StatusSeeOther, body)
 				if got := res.Header.Get("Location"); got != next {
 					t.Errorf("safe next %q changed to %q", next, got)
 				}
+			}
+			// Already-authenticated GET /auth/login?next=/manage/?agent=stable preserves safe next.
+			cookie := h.login(t, "")
+			res, body := h.request(t, "GET", h.loginURL+"?next="+url.QueryEscape(root+"?agent=stable"), "", nil, cookie)
+			expectStatus(t, res, http.StatusSeeOther, body)
+			if got := res.Header.Get("Location"); got != root+"?agent=stable" {
+				t.Errorf("authenticated login redirect dropped query: got %q, want %q", got, root+"?agent=stable")
 			}
 		})
 	}
@@ -512,6 +519,8 @@ func TestFormOwnerSessionAndAgentBearerStaySeparate(t *testing.T) {
 			keyID, token := h.approveAndPickupKey(t, http.Header{"Origin": {h.server.URL}}, cookie)
 			for _, check := range []struct{ method, target string }{
 				{"GET", h.apiURL},
+				{"GET", h.prefix + "/api/agent/requests"},
+				{"GET", h.prefix + "/api/agent/keys"},
 				{"GET", h.prefix + "/api/agent/rooms/stable/prompt"},
 				{"GET", h.prefix + "/api/agent/rooms/stable/requests"},
 				{"POST", h.prefix + "/api/agent/rooms/stable/requests/unknown/approve"},
