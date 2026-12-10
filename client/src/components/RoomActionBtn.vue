@@ -114,7 +114,7 @@ export default class RoomActionBtn extends Vue {
         if (!result.isConfirmed) return
       }
 
-      await this.$store.dispatch(this.tmpl.dispatch, this.roomId)
+      const actionResult = await this.$store.dispatch(this.tmpl.dispatch, this.roomId)
       if (this.action === 'remove' && profileId) {
         if (deleteProfile) {
           try {
@@ -147,6 +147,7 @@ export default class RoomActionBtn extends Vue {
           : this.tmpl.msg,
         icon: 'success',
       })
+      this.$emit('done', actionResult)
     } catch (e) {
       const response = (e as AxiosError).response
       await this.$swal({

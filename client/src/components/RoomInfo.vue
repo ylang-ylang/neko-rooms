@@ -69,11 +69,11 @@
           </v-simple-table>
         </v-col>
       </v-row>
-      <template v-if="statsErr && room.running">
+      <template v-if="statsErr && room && room.running">
         <v-alert
           border="left"
           type="info"
-          v-if="room.status.includes('starting')"
+          v-if="room.status && room.status.includes('starting')"
         >
           <p><strong>Room stats are not available.</strong></p>
           <p class="mb-0">Because room is currently starting. They will be availalbe soon.</p>
@@ -89,7 +89,7 @@
       </template>
       
       <div class="text-center mt-3">
-        <v-btn @click="LoadStats" :loading="statsLoading" :disabled="!room.running">Reload</v-btn>
+        <v-btn @click="LoadStats" :loading="statsLoading" :disabled="!room || !room.running">Reload</v-btn>
       </div>
 
       <div class="my-3 headline">Main settings</div>
@@ -98,7 +98,27 @@
           <tbody>
             <tr><th style="width:50%;"> Name </th><td>{{ settings.name }}</td></tr>
             <tr v-if="settings.profile_id"><th> Browser profile </th><td class="text-break">{{ settings.profile_name }} ({{ settings.profile_id }})<div>Retained after deployment removal.</div></td></tr>
-            <tr><th> Neko image </th><td class="text-break">{{ settings.neko_image }}</td></tr>
+            <tr>
+              <th> Neko image </th>
+              <td>
+                <div class="room-info-image d-flex align-center">
+                  <span class="text-break">{{ settings.neko_image }}</span>
+                  <v-tooltip v-if="room && room.is_outdated" bottom open-delay="300">
+                    <template v-slot:activator="{ on, attrs }">
+                      <v-icon v-bind="attrs" v-on="on" class="ml-1 flex-shrink-0" color="warning">mdi-update</v-icon>
+                    </template>
+                    <span>This image is outdated. Recreate room to update it.</span>
+                  </v-tooltip>
+                  <RoomActionBtn
+                    action="recreate"
+                    :roomId="roomId"
+                    :disabled="!room"
+                    class="ml-1 flex-shrink-0"
+                    @done="onRecreated"
+                  />
+                </div>
+              </td>
+            </tr>
             <tr><th> User password </th><td>
               <RoomLink :roomId="roomId" :password="settings.user_pass" label="invite link for users" />
             </td></tr>
@@ -232,6 +252,7 @@
 import { Vue, Component, Prop, Watch } from 'vue-property-decorator'
 import { AxiosError } from 'axios'
 import RoomLink from './RoomLink.vue'
+import RoomActionBtn from './RoomActionBtn.vue'
 
 import {
   RoomStats,
@@ -243,6 +264,7 @@ import {
 @Component({
   components: {
     RoomLink,
+    RoomActionBtn,
   }
 })
 export default class RoomInfo extends Vue {
@@ -255,8 +277,16 @@ export default class RoomInfo extends Vue {
   public settingsLoading = false
   public settings: RoomSettings | null = null
 
-  get room(): RoomEntry {
+  get room(): RoomEntry | undefined {
     return this.$store.state.rooms.find(({ id }: RoomEntry) => id == this.roomId)
+  }
+
+  onRecreated(recreated?: RoomEntry) {
+    if (recreated?.id) {
+      this.$emit('recreated', recreated.id)
+    } else {
+      this.$emit('close')
+    }
   }
 
   @Watch('roomId', { immediate: true })
@@ -264,11 +294,15 @@ export default class RoomInfo extends Vue {
     this.stats = null
     this.statsErr = ""
     this.settings = null
+    if (!roomId) {
+      this.settingsLoading = false
+      return
+    }
     this.settingsLoading = true
   
     try {
       this.settings = await this.$store.dispatch('ROOMS_SETTINGS', roomId)
-      if (this.room.running) {
+      if (this.room?.running) {
         this.LoadStats()
       }
     } catch(e) {
@@ -293,6 +327,7 @@ export default class RoomInfo extends Vue {
 
   @Watch('room.status')
   async LoadStats() {
+    if (!this.room || !this.room.running) return
     this.statsLoading = true
   
     try {

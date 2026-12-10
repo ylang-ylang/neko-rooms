@@ -28,19 +28,23 @@ test('global stylesheet allows vertical scrolling on /manage/ without locking ht
   assert.match(scss, /html\s*\{[^}]*overflow-y:\s*auto;/s)
 })
 
-test('App.vue avoids nested fill-height container and keeps app bar compact on xs screens', () => {
+test('App.vue avoids nested fill-height container, strips header/footer clutter, and keeps Sign out', () => {
   const sfc = parseSfc('src/App.vue')
   const template = sfc.template.content
   const style = sfc.styles.map(block => block.content).join('\n')
 
   assert.doesNotMatch(template, /fill-height/)
   assert.match(template, /<v-main>\s*<Home \/>\s*<\/v-main>/s)
-  assert.match(template, /class="d-none d-sm-inline[^"]*"[^>]*>\s*by <a/s)
-  assert.match(template, /class="app-bar-user\b/)
-  assert.match(style, /\.app-bar-user\s*\{[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s)
+  assert.match(template, /neko-rooms/)
+  assert.match(template, /Sign out/)
+  assert.doesNotMatch(template, /m1k1o|github\.com|<v-footer|auth\.username|app-bar-user/)
+  assert.doesNotMatch(style, /\.app-bar-user/)
+
+  const indexHtml = read('public/index.html')
+  assert.doesNotMatch(indexHtml, /m1k1o|Selfhosted collaborative browser|<p>/)
 })
 
-test('Home.vue renders Ports gauge in normal flow and uses responsive flex toolbar without asymmetric margins', () => {
+test('Home.vue renders Ports gauge in normal flow, removes Image tools/Pull, and uses responsive flex toolbar', () => {
   const sfc = parseSfc('src/views/Home.vue')
   const template = sfc.template.content
   const style = sfc.styles.map(block => block.content).join('\n')
@@ -51,6 +55,9 @@ test('Home.vue renders Ports gauge in normal flow and uses responsive flex toolb
   assert.match(template, /<v-col cols="12" sm="auto"/)
   assert.match(template, /<v-col cols="12" sm class="home-actions d-flex flex-wrap align-center justify-sm-end/)
   assert.doesNotMatch(template, /<(Profiles|RoomsQuick)\s+class="mr-3"/)
+  assert.doesNotMatch(template, /Image tools|showImageTools|showImageColumn|show-image-column|<Pull\b/)
+  assert.doesNotMatch(sfc.script.content, /Pull|showImageTools|showImageColumn/)
+  assert.doesNotMatch(style, /\.image-tools/)
   assert.match(style, /\.home-actions\s*\{[^}]*gap:/s)
 
   const filename = resolve(root, 'src/views/Home.vue')
@@ -61,7 +68,6 @@ test('Home.vue renders Ports gauge in normal flow and uses responsive flex toolb
     '@/components/RoomsList.vue': stub,
     '@/components/RoomsQuick.vue': stub,
     '@/components/RoomsCreate.vue': stub,
-    '@/components/Pull.vue': stub,
     '@/components/Profiles.vue': stub,
     '@/api/index': {},
   }
@@ -95,8 +101,8 @@ test('Home.vue renders Ports gauge in normal flow and uses responsive flex toolb
   })
   assert.equal(desktop.gaugeSize, 100)
   assert.equal(desktop.gaugeWidth, 15)
-  assert.equal(desktop.showImageTools, false)
-  assert.equal(desktop.showImageColumn, false)
+  assert.equal('showImageTools' in desktop, false)
+  assert.equal('showImageColumn' in desktop, false)
   desktop.$destroy()
 })
 

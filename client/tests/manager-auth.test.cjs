@@ -282,10 +282,11 @@ function descendants(node) {
   return [node, ...(node.children || []).flatMap(descendants)]
 }
 
-test('rendered logout is a native POST form only in form mode, using the server URL and escaped username text', () => {
+test('rendered logout is a native POST form only in form mode, without username or credit links/footer', () => {
   const template = compiler.parseComponent(readFileSync(resolve(root, 'src/App.vue'), 'utf8')).template.content
   const compiled = compiler.compile(template)
   assert.deepEqual(compiled.errors, [])
+  assert.doesNotMatch(template, /m1k1o|github\.com|<v-footer|auth\.username/)
   const render = compiler.compileToFunctions(template).render
   for (const prefix of ['/manage', '/nested/manage', '']) {
     for (const mode of ['form', 'basic', 'proxy', 'none']) {
@@ -294,7 +295,10 @@ test('rendered logout is a native POST form only in form mode, using the server 
       const nodes = descendants(instance._render())
       const forms = nodes.filter(node => node.tag === 'form')
       assert.equal(forms.length, mode === 'form' ? 1 : 0)
-      assert.ok(nodes.some(node => node.text === '<owner&name>'))
+      assert.ok(nodes.some(node => node.text && node.text.trim() === 'neko-rooms'))
+      assert.ok(!nodes.some(node => node.tag === 'a'))
+      assert.ok(!nodes.some(node => node.tag === 'v-footer'))
+      assert.ok(!nodes.some(node => node.text && node.text.includes('<owner&name>')))
       if (mode === 'form') {
         assert.equal(forms[0].data.attrs.method, 'post')
         assert.equal(forms[0].data.attrs.action, auth.logout_url)

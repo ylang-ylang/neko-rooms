@@ -54,31 +54,7 @@
       </v-col>
     </v-row>
 
-    <RoomsList :loading="loading" :show-image-column="showImageColumn" />
-
-    <div class="image-tools mt-4">
-      <v-btn
-        text
-        x-small
-        color="grey"
-        class="image-tools-toggle px-1"
-        :aria-expanded="String(showImageTools)"
-        @click="showImageTools = !showImageTools"
-      >
-        <v-icon x-small left>{{ showImageTools ? 'mdi-chevron-down' : 'mdi-chevron-right' }}</v-icon>
-        Image tools
-      </v-btn>
-      <div v-if="showImageTools" class="image-tools-body mt-2 pa-3">
-        <v-switch
-          v-model="showImageColumn"
-          dense
-          hide-details
-          label="Show Neko image & recreate column"
-          class="ma-0 pa-0"
-        />
-        <Pull />
-      </div>
-    </div>
+    <RoomsList :loading="loading" />
   </v-container>
 </template>
 
@@ -88,7 +64,6 @@ import { AxiosError } from 'axios'
 import RoomsList from '@/components/RoomsList.vue'
 import RoomsQuick from '@/components/RoomsQuick.vue'
 import RoomsCreate from '@/components/RoomsCreate.vue'
-import Pull from '@/components/Pull.vue'
 import Profiles from '@/components/Profiles.vue'
 import { RoomEntry } from '@/api/index'
 
@@ -97,15 +72,12 @@ import { RoomEntry } from '@/api/index'
     RoomsList,
     RoomsQuick,
     RoomsCreate,
-    Pull,
     Profiles,
   }
 })
 export default class Home extends Vue {
   public loading = false
   public dialog = false
-  public showImageTools = false
-  public showImageColumn = false
 
   public interval!: number
   public autoRefresh = 0
@@ -252,26 +224,5 @@ export default class Home extends Vue {
 }
 .home-actions {
   gap: 8px 10px;
-}
-.image-tools {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-}
-.image-tools-toggle {
-  text-transform: none;
-  letter-spacing: normal;
-  opacity: 0.72;
-}
-.image-tools-body {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px 16px;
-  width: 100%;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.02);
 }
 </style>

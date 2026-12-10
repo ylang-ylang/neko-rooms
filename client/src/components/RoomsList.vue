@@ -113,26 +113,6 @@
           </v-tooltip>
         </div>
       </template>
-      <template v-slot:[`item.neko_image`]="{ item }">
-        <div class="room-image d-flex align-center">
-          <RoomActionBtn action="recreate" :roomId="item.id" />
-          <v-tooltip bottom open-delay="300" :disabled="!item.neko_image">
-            <template v-slot:activator="{ on, attrs }">
-              <div v-bind="attrs" v-on="on" class="room-image-label ml-2" :aria-label="item.neko_image ? 'Neko image: ' + item.neko_image : undefined">
-                <div class="room-image-name">{{ formatImage(item.neko_image).name }}</div>
-                <div v-if="formatImage(item.neko_image).digest" class="room-image-digest">{{ formatImage(item.neko_image).digest }}</div>
-              </div>
-            </template>
-            <span class="room-image-tooltip">{{ item.neko_image }}</span>
-          </v-tooltip>
-          <v-tooltip bottom open-delay="300" v-if="item.is_outdated">
-            <template v-slot:activator="{ on, attrs }">
-              <v-icon v-bind="attrs" v-on="on" class="ml-1 flex-shrink-0" color="warning">mdi-update</v-icon>
-            </template>
-            <div class="text-center">This image is outdated. <br> Recreate room to update it.</div>
-          </v-tooltip>
-        </div>
-      </template>
       <template v-slot:[`item.max_connections`]="{ item }">
         <span v-if="item.max_connections > 0">{{ item.max_connections }}</span>
         <i v-else>uses mux</i>
@@ -365,7 +345,7 @@
           Room information
         </v-card-title>
         <v-card-text>
-          <RoomInfo v-if="dialog" :roomId="roomId" />
+          <RoomInfo v-if="dialog" :roomId="roomId" @recreated="onRoomRecreated" @close="dialog = false" />
         </v-card-text>
         <v-card-actions>
           <v-spacer></v-spacer>
@@ -395,7 +375,6 @@ import {
   updateAgentKey,
 } from '@/api/agent'
 import { roomNameRules } from '@/utils/room-name'
-import { formatNekoImage } from '@/utils/neko-image'
 import RoomInfo from '@/components/RoomInfo.vue'
 import RoomActionBtn from '@/components/RoomActionBtn.vue'
 import AgentAccess from '@/components/AgentAccess.vue'
@@ -416,7 +395,6 @@ interface TTLPresetOption {
 })
 export default class RoomsList extends Vue {
   @Prop(Boolean) readonly loading!: boolean
-  @Prop({ type: Boolean, default: false }) readonly showImageColumn!: boolean
 
   public dialog = false
   public roomId = ''
@@ -790,9 +768,6 @@ export default class RoomsList extends Vue {
       ...(!this.$store.state.roomsConfig.uses_mux ? [
         { text: 'Max connections', value: 'max_connections' }
       ] : []),
-      ...(this.showImageColumn ? [
-        { text: 'Neko image', value: 'neko_image' }
-      ] : []),
       { text: 'Status', value: 'status' },
       { text: 'Created', value: 'created' },
       {
@@ -814,8 +789,12 @@ export default class RoomsList extends Vue {
     return this.$store.state.rooms
   }
 
-  formatImage(image?: string) {
-    return formatNekoImage(image)
+  onRoomRecreated(newRoomId?: string): void {
+    if (newRoomId) {
+      this.roomId = newRoomId
+    } else {
+      this.dialog = false
+    }
   }
 
   async Reload(roomId: string) {
@@ -844,38 +823,6 @@ export default class RoomsList extends Vue {
 .room-profile-tooltip { display: block; max-width: min(400px, calc(100vw - 48px)); white-space: normal; overflow-wrap: anywhere; }
 .room-list ::v-deep .room-profile .v-chip__content { min-width: 0; max-width: 100%; }
 .room-list ::v-deep .room-profile-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.room-list ::v-deep .room-image {
-  min-width: 0;
-  max-width: min(13.5rem, 100%);
-}
-.room-list ::v-deep .room-image-label {
-  min-width: 0;
-  flex: 1 1 auto;
-  overflow: hidden;
-  text-align: left;
-  cursor: default;
-}
-.room-list ::v-deep .room-image-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  line-height: 1.3;
-}
-.room-list ::v-deep .room-image-digest {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: monospace;
-  font-size: 0.75rem;
-  line-height: 1.25;
-  opacity: 0.72;
-}
-.room-image-tooltip {
-  display: block;
-  max-width: min(440px, calc(100vw - 48px));
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
 .room-list ::v-deep .room-actions {
   white-space: nowrap;
 }
@@ -930,9 +877,6 @@ export default class RoomsList extends Vue {
   }
 }
 @media (min-width: 600px) {
-  .room-list ::v-deep .room-image {
-    min-width: 9.5rem;
-  }
   /* The optional connections column needs a narrower action cell, not smaller targets. */
   .room-list ::v-deep .room-actions--compact {
     display: grid;

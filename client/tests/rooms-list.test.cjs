@@ -37,7 +37,6 @@ const defaultAgentApi = {
 const mocks = {
   '@/api/agent': defaultAgentApi,
   '@/utils/room-name': nameRules,
-  '@/utils/neko-image': nekoImageUtils,
   '@/components/RoomActionBtn.vue': action,
   '@/components/RoomInfo.vue': Vue.extend({ props: ['roomId'] }),
   '@/components/AgentAccess.vue': Vue.extend({ props: ['roomName'] }),
@@ -77,23 +76,19 @@ function slot(instance, name, item = rooms[0]) {
   return elements(table(instance).data.scopedSlots['item.' + name]({ item }))
 }
 
-test('room columns hide Neko image by default and include it only when showImageColumn is enabled', () => {
+test('room columns omit Neko image column and showImageColumn prop', () => {
+  assert.doesNotMatch(source.template.content, /item\.neko_image/)
+  assert.doesNotMatch(source.script.content, /showImageColumn|formatNekoImage/)
   for (const usesMux of [true, false]) {
     const instance = list(usesMux)
     assert.equal(instance.rooms, rooms)
     assert.equal(table(instance).data.attrs.items, rooms)
+    assert.equal(table(instance).data.scopedSlots['item.neko_image'], undefined)
     assert.deepEqual(plain(instance.headers.map(header => header.value)), [
       'url', 'name', ...(!usesMux ? ['max_connections'] : []),
       'status', 'created', 'actions', 'agent', 'destroy',
     ])
     instance.$destroy()
-
-    const withImage = list(usesMux, async () => ({ id: 'new-room' }), { showImageColumn: true })
-    assert.deepEqual(plain(withImage.headers.map(header => header.value)), [
-      'url', 'name', ...(!usesMux ? ['max_connections'] : []),
-      'neko_image', 'status', 'created', 'actions', 'agent', 'destroy',
-    ])
-    withImage.$destroy()
   }
 })
 
@@ -145,36 +140,13 @@ test('formatNekoImage compacts long digest-pinned images while preserving full r
   assert.deepEqual(plain(formatNekoImage(undefined)), { name: '', digest: '', short: '', full: '' })
 })
 
-test('long names stay visible while pinned images display compact name/digest with full tooltip and aria-label', () => {
+test('long names, status, and created columns render cleanly without an inline Neko image column', () => {
   const instance = list()
   for (const room of rooms) {
     assert.equal(text(slot(instance, 'name', room)[0]).trim(), room.name)
-    const image = slot(instance, 'neko_image', room)[0]
-    const [recreate, tooltip] = elements(image.children)
-    assert.deepEqual(plain(recreate.componentOptions.propsData), { action: 'recreate', roomId: room.id })
-    assert.equal(tooltip.data.attrs.disabled, false)
-    const label = elements(tooltip.data.scopedSlots.activator({ on: {}, attrs: {} }))[0]
-    assert.equal(label.data.attrs['aria-label'], 'Neko image: ' + pinnedImage)
-    assert.equal(label.data.attrs.title, undefined)
-    const [nameEl, digestEl] = elements(label.children)
-    assert.equal(nameEl.data.staticClass, 'room-image-name')
-    assert.equal(text(nameEl), 'chromium:3.2.0')
-    assert.equal(digestEl.data.staticClass, 'room-image-digest')
-    assert.equal(text(digestEl), '@270face8')
-    assert.equal(text(elements(tooltip.children)[0]), pinnedImage)
     assert.equal(text(slot(instance, 'status', room)[0]).trim(), room.status)
     assert.equal(table(instance).data.scopedSlots['item.created']({ item: room })[0].text.trim(), 'relative ' + room.created)
   }
-  const plainRoom = { ...rooms[0], neko_image: 'm1k1o/neko:chromium' }
-  const [, plainTooltip] = elements(slot(instance, 'neko_image', plainRoom)[0].children)
-  const plainLabel = elements(plainTooltip.data.scopedSlots.activator({ on: {}, attrs: {} }))[0]
-  assert.equal(plainLabel.data.attrs['aria-label'], 'Neko image: m1k1o/neko:chromium')
-  assert.equal(elements(plainLabel.children).length, 1)
-  assert.equal(text(elements(plainLabel.children)[0]), 'neko:chromium')
-  assert.equal(text(elements(plainTooltip.children)[0]), 'm1k1o/neko:chromium')
-  const emptyRoom = { ...rooms[0], neko_image: '' }
-  const [, emptyTooltip] = elements(slot(instance, 'neko_image', emptyRoom)[0].children)
-  assert.equal(emptyTooltip.data.attrs.disabled, true)
   instance.$destroy()
 })
 
@@ -427,18 +399,13 @@ test('optional connections use compact desktop actions without shrinking targets
   assert.match(source.styles[0].content, /@media \(min-width: 600px\)\s*\{[\s\S]*\.room-actions--compact\s*\{[^}]*grid-template-columns: repeat\(3, 36px\);[^}]*width: max-content;/)
 })
 
-test('layout rules are scoped, compact image cells cleanly and leave mux action buttons on one line', () => {
+test('layout rules are scoped, drop unused image-column styles, and leave mux action buttons on one line', () => {
   assert.deepEqual(compiler.compile(source.template.content).errors, [])
   assert.equal(source.styles.length, 1)
   assert.equal(source.styles[0].scoped, true)
   const style = source.styles[0].content
   assert.match(style, /\.room-name\s*\{[^}]*min-width:[^}]*overflow-wrap: anywhere/s)
-  assert.match(style, /\.room-image\s*\{[^}]*max-width:\s*min\(13\.5rem,\s*100%\)/s)
-  assert.match(style, /@media \(min-width: 600px\)\s*\{[\s\S]*\.room-image\s*\{[^}]*min-width:\s*9\.5rem/s)
-  assert.match(style, /\.room-image-label\s*\{[^}]*text-align:\s*left/s)
-  assert.match(style, /\.room-image-name\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap/s)
-  assert.match(style, /\.room-image-digest\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap/s)
-  assert.match(style, /\.room-image-tooltip\s*\{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere/s)
+  assert.doesNotMatch(style, /\.room-image\b/)
   assert.match(style, /\.room-actions\s*\{[^}]*white-space: nowrap/s)
   assert.doesNotMatch(style, /table-layout:\s*fixed/)
   assert.doesNotMatch(style.match(/\.room-name\s*\{([^}]*)\}/)[1], /overflow:\s*hidden/)
@@ -638,4 +605,184 @@ test('RoomsList deep-link ?agent=<roomName> auto-opens AgentAccess once when roo
   await settle()
   assert.equal(instance.agentRoomName, '')
   instance.$destroy()
+})
+
+test('RoomInfo shows Neko image, outdated warning tooltip, Recreate button, and handles post-recreate container ID change safely', async () => {
+  const infoPath = resolve(root, 'src/components/RoomInfo.vue')
+  const infoSfc = compiler.parseComponent(readFileSync(infoPath, 'utf8'))
+  assert.deepEqual(compiler.compile(infoSfc.template.content).errors, [])
+  const infoCompiled = compiler.compileToFunctions(infoSfc.template.content)
+
+  const actionBtnPath = resolve(root, 'src/components/RoomActionBtn.vue')
+  const actionBtnSfc = compiler.parseComponent(readFileSync(actionBtnPath, 'utf8'))
+  const actionBtnExports = {}
+  runInNewContext(ts.transpileModule(actionBtnSfc.script.content, {
+    compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: actionBtnPath,
+  }).outputText, {
+    exports: actionBtnExports,
+    require: createRequire(actionBtnPath),
+  }, { filename: actionBtnPath })
+  const RoomActionBtn = actionBtnExports.default
+
+  const infoExports = {}
+  const infoMocks = {
+    './RoomLink.vue': Vue.extend({ props: ['roomId', 'password', 'label'] }),
+    './RoomActionBtn.vue': action,
+    '@/api/index': {},
+  }
+  runInNewContext(ts.transpileModule(infoSfc.script.content, {
+    compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: infoPath,
+  }).outputText, {
+    exports: infoExports,
+    require: name => infoMocks[name] || createRequire(infoPath)(name),
+  }, { filename: infoPath })
+  const RoomInfo = infoExports.default
+
+  Vue.filter('nanocpus', v => String(v))
+  Vue.filter('memory', v => String(v))
+
+  const outdatedRoom = { ...rooms[0], id: 'old-room-id', is_outdated: true, running: true, status: 'Up 5 minutes' }
+  const recreatedRoom = { ...rooms[0], id: 'new-room-id', is_outdated: false, running: true, status: 'Up 1 second' }
+  const storeState = Vue.observable({
+    rooms: [outdatedRoom],
+    roomsConfig: { uses_mux: true },
+    browserPolicyExtensions: [],
+  })
+  const dispatches = []
+  const settingsFixture = {
+    name: outdatedRoom.name,
+    neko_image: pinnedImage,
+    user_pass: 'u',
+    admin_pass: 'a',
+    max_connections: 0,
+    control_protection: false,
+    implicit_control: true,
+    screen: '1920x1080@30',
+    video_codec: 'vp8',
+    video_bitrate: 3072,
+    video_pipeline: '',
+    video_max_fps: 30,
+    audio_codec: 'opus',
+    audio_bitrate: 128,
+    audio_pipeline: '',
+    broadcast_pipeline: '',
+    envs: {},
+    labels: {},
+    mounts: [],
+    resources: { nano_cpus: 0, memory: 0, cpu_shares: 0, shm_size: 2147483648, gpus: [], devices: [] },
+    hostname: 'neko',
+    dns: null,
+    browser_policy: null,
+  }
+  const dispatch = async (type, payload) => {
+    dispatches.push([type, payload])
+    if (type === 'ROOMS_SETTINGS') return { ...settingsFixture }
+    if (type === 'ROOMS_STATS') return { connections: 0, host: '', members: [] }
+    if (type === 'ROOMS_RECREATE') {
+      storeState.rooms = [recreatedRoom]
+      return recreatedRoom
+    }
+    return undefined
+  }
+
+  const emittedRecreated = []
+  const emittedClose = []
+  const info = new RoomInfo({
+    ...infoCompiled,
+    propsData: { roomId: 'old-room-id' },
+    beforeCreate() {
+      this.$store = { state: storeState, dispatch }
+      this.$swal = async () => ({ isConfirmed: true })
+    },
+  })
+  info.$on('recreated', id => emittedRecreated.push(id))
+  info.$on('close', () => emittedClose.push(true))
+  await settle()
+
+  const walkInfo = node => {
+    if (!node) return []
+    const children = [...(node.children || [])]
+    if (node.tag === 'v-simple-table' && node.data?.scopedSlots?.default) {
+      children.push(...(node.data.scopedSlots.default() || []))
+    }
+    return [node, ...children.flatMap(walkInfo)]
+  }
+  const findImageRow = vnode => walkInfo(vnode).find(node => node.data?.staticClass?.includes('room-info-image'))
+
+  // Outdated room renders image text, warning mdi-update icon with tooltip, and Recreate RoomActionBtn
+  const imageRow = findImageRow(info._render())
+  assert.ok(imageRow, 'expected .room-info-image container inside RoomInfo')
+  assert.match(text(imageRow), new RegExp(pinnedImage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  const outdatedTooltip = descendants(imageRow).find(node => node.tag === 'v-tooltip')
+  assert.ok(outdatedTooltip, 'expected outdated warning tooltip when room.is_outdated is true')
+  assert.equal(text(elements(outdatedTooltip.children)[0]).trim(), 'This image is outdated. Recreate room to update it.')
+  const warningIcon = elements(outdatedTooltip.data.scopedSlots.activator({ on: {}, attrs: {} }))[0]
+  assert.equal(warningIcon.data.attrs.color, 'warning')
+  assert.equal(text(warningIcon).trim(), 'mdi-update')
+  const recreateBtn = descendants(imageRow).find(node => node.componentOptions?.propsData?.action === 'recreate')
+  assert.ok(recreateBtn, 'expected RoomActionBtn action="recreate" inside RoomInfo')
+  assert.equal(recreateBtn.componentOptions.propsData.roomId, 'old-room-id')
+  assert.equal(recreateBtn.componentOptions.propsData.disabled, false)
+
+  // Simulate clicking Recreate via real RoomActionBtn: ROOMS_RECREATE removes old ID and adds new ID
+  const statsCallsBefore = dispatches.filter(([t]) => t === 'ROOMS_STATS').length
+  const btn = new RoomActionBtn({
+    propsData: { action: 'recreate', roomId: 'old-room-id' },
+    beforeCreate() {
+      this.$store = { state: storeState, dispatch }
+      this.$swal = async () => ({ isConfirmed: true })
+    },
+  })
+  const btnDone = []
+  btn.$on('done', payload => { btnDone.push(payload); info.onRecreated(payload) })
+  await btn.Action()
+  await settle()
+
+  // While roomId is still old-room-id (old room deleted from store), RoomInfo renders safely without throwing or calling ROOMS_STATS
+  assert.equal(info.room, undefined)
+  assert.equal(dispatches.filter(([t]) => t === 'ROOMS_STATS').length, statsCallsBefore)
+  const missingRoomVnode = info._render()
+  const missingRow = findImageRow(missingRoomVnode)
+  assert.equal(descendants(missingRow).find(node => node.tag === 'v-tooltip'), undefined)
+  assert.equal(descendants(missingRow).find(node => node.componentOptions?.propsData?.action === 'recreate').componentOptions.propsData.disabled, true)
+
+  // RoomActionBtn emitted done with recreated room and RoomInfo emitted recreated with new ID
+  assert.equal(btnDone.length, 1)
+  assert.equal(btnDone[0].id, 'new-room-id')
+  assert.deepEqual(emittedRecreated, ['new-room-id'])
+  assert.deepEqual(emittedClose, [])
+
+  // Without a new room ID, RoomInfo emits close cleanly
+  info.onRecreated(undefined)
+  assert.deepEqual(emittedClose, [true])
+
+  // RoomsList updates roomId on recreated and closes dialog when no ID is returned
+  const listInst = list()
+  listInst.roomId = 'old-room-id'
+  listInst.dialog = true
+  listInst.onRoomRecreated('new-room-id')
+  assert.equal(listInst.roomId, 'new-room-id')
+  assert.equal(listInst.dialog, true)
+  listInst.onRoomRecreated(undefined)
+  assert.equal(listInst.dialog, false)
+
+  // Fresh (non-outdated) room hides the warning icon
+  storeState.rooms = [recreatedRoom]
+  const freshInfo = new RoomInfo({
+    ...infoCompiled,
+    propsData: { roomId: 'new-room-id' },
+    beforeCreate() {
+      this.$store = { state: storeState, dispatch }
+      this.$swal = async () => ({ isConfirmed: true })
+    },
+  })
+  await settle()
+  const freshRow = findImageRow(freshInfo._render())
+  assert.equal(descendants(freshRow).find(node => node.tag === 'v-tooltip'), undefined)
+  assert.equal(descendants(freshRow).find(node => node.componentOptions?.propsData?.action === 'recreate').componentOptions.propsData.disabled, false)
+
+  btn.$destroy()
+  info.$destroy()
+  freshInfo.$destroy()
+  listInst.$destroy()
 })
