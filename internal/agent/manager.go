@@ -37,11 +37,28 @@ type Manager struct {
 	dialer      websocket.Dialer
 }
 
+type Options struct {
+	PublicURL       string
+	AdminPathPrefix string
+	KeyStorePath    string
+}
+
 func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manager, error) {
+	rawPrefix := ""
+	if len(adminPathPrefix) > 0 {
+		rawPrefix = adminPathPrefix[0]
+	}
+	return NewWithOptions(rooms, Options{
+		PublicURL:       publicURL,
+		AdminPathPrefix: rawPrefix,
+	})
+}
+
+func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 	var base *url.URL
-	if publicURL != "" {
+	if opts.PublicURL != "" {
 		var err error
-		base, err = url.Parse(publicURL)
+		base, err = url.Parse(opts.PublicURL)
 		if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || base.Opaque != "" {
 			return nil, errors.New("agent.public_url must be an absolute HTTP(S) public prefix without credentials, query or fragment")
 		}
@@ -49,14 +66,18 @@ func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manage
 		base.RawPath = ""
 	}
 	rawPrefix := "/"
-	if len(adminPathPrefix) > 0 && adminPathPrefix[0] != "" {
-		rawPrefix = adminPathPrefix[0]
+	if opts.AdminPathPrefix != "" {
+		rawPrefix = opts.AdminPathPrefix
 	}
 	cleanPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawPrefix)), "/")
+	reg, err := newRegistryWithStore(opts.KeyStorePath)
+	if err != nil {
+		return nil, err
+	}
 	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	return &Manager{
 		rooms:       rooms,
-		registry:    newRegistry(),
+		registry:    reg,
 		approvals:   newApprovalStore(),
 		publicURL:   base,
 		adminPrefix: cleanPrefix,
@@ -67,6 +88,10 @@ func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manage
 		},
 		dialer: websocket.Dialer{NetDialContext: dial, HandshakeTimeout: 10 * time.Second},
 	}, nil
+}
+
+func (m *Manager) ActiveKeyCount() int {
+	return m.registry.count()
 }
 
 // Mount is called only from the existing, admin-protected API mount.
@@ -746,13 +771,15 @@ func (m *Manager) handleAgentMe(w http.ResponseWriter, r *http.Request) {
 		}
 		meta, err = m.registry.updateLabelByToken(token, room, label)
 		if err != nil {
-			status := http.StatusUnauthorized
-			if errors.Is(err, errWrongRoom) {
-				status = http.StatusForbidden
-			} else {
+			switch {
+			case errors.Is(err, errUnauthorized):
 				w.Header().Set("WWW-Authenticate", "Bearer")
+				http.Error(w, err.Error(), http.StatusUnauthorized)
+			case errors.Is(err, errWrongRoom):
+				http.Error(w, err.Error(), http.StatusForbidden)
+			default:
+				http.Error(w, "unable to persist label update", http.StatusServiceUnavailable)
 			}
-			http.Error(w, err.Error(), status)
 			return
 		}
 		m.approvals.syncPickupForKey(meta)
@@ -842,11 +869,11 @@ func (m *Manager) updateKey(w http.ResponseWriter, r *http.Request) {
 	}
 	updated, err := m.registry.update(chi.URLParam(r, "roomName"), chi.URLParam(r, "keyID"), ttlUpdate, slidingUpdate)
 	if err != nil {
-		if errors.Is(err, errShutdown) {
-			http.Error(w, "unable to update temporary key", http.StatusServiceUnavailable)
+		if errors.Is(err, errKeyNotFound) {
+			http.Error(w, "temporary key not found in this room", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "temporary key not found in this room", http.StatusNotFound)
+		http.Error(w, "unable to update temporary key", http.StatusServiceUnavailable)
 		return
 	}
 	m.approvals.syncPickupForKey(updated)

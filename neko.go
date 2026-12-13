@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
+	"syscall"
 
 	"github.com/docker/docker/client"
 	"github.com/rs/zerolog"
@@ -147,9 +149,25 @@ func (main *MainCtx) Start() {
 		main.Configs.Room.NekoImages,
 	)
 
-	main.agentManager, err = agent.New(main.roomManager, main.Configs.Server.AgentPublicURL, main.Configs.Server.Admin.PathPrefix)
+	keyStorePath := ""
+	if main.Configs.Room.StorageEnabled && main.Configs.Room.StorageInternal != "" {
+		keyStorePath = filepath.Join(main.Configs.Room.StorageInternal, "agent-keys.json")
+	}
+	main.agentManager, err = agent.NewWithOptions(main.roomManager, agent.Options{
+		PublicURL:       main.Configs.Server.AgentPublicURL,
+		AdminPathPrefix: main.Configs.Server.Admin.PathPrefix,
+		KeyStorePath:    keyStorePath,
+	})
 	if err != nil {
 		main.logger.Panic().Err(err).Msg("invalid Agent CDP configuration")
+	}
+	if keyStorePath != "" {
+		main.logger.Info().
+			Str("path", keyStorePath).
+			Int("loaded_keys", main.agentManager.ActiveKeyCount()).
+			Msg("persistent agent key store enabled")
+	} else {
+		main.logger.Warn().Msg("persistent agent key store disabled (storage unavailable); approved keys will stay in memory only")
 	}
 
 	main.apiManager = api.New(
@@ -181,8 +199,8 @@ func (main *MainCtx) Start() {
 func (main *MainCtx) Shutdown() {
 	var err error
 
-	// http.Server.Shutdown does not close hijacked WebSockets. Invalidate keys
-	// and close both sides before draining HTTP requests or stopping managers.
+	// http.Server.Shutdown does not close hijacked WebSockets. Flush persisted
+	// key metadata and close open WebSockets before draining HTTP requests.
 	main.agentManager.Shutdown()
 
 	err = main.serverManager.Shutdown()
@@ -204,7 +222,7 @@ func (main *MainCtx) ServeCommand(cmd *cobra.Command, args []string) {
 	main.logger.Info().Msg("neko_rooms ready")
 
 	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, os.Interrupt)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 	sig := <-quit
 
 	main.logger.Warn().Msgf("received %s, attempting graceful shutdown.", sig)

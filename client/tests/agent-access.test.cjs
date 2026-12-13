@@ -511,7 +511,7 @@ test('Vue templates compile; Agent dialog uses Device Approval exclusively and l
       assert.match(template, /key\.access_count/)
       assert.match(template, /key\.last_used_at/)
       assert.doesNotMatch(template, /\{\{\s*key\.(key|prompt|cdp_url)\s*\}\}/)
-      assert.match(template, /Restarting Manager invalidates all temporary keys/)
+      assert.match(template, /Approved keys persist across Manager restarts until expired or revoked/)
       assert.match(template, /Automatic copy failed/)
     }
   }

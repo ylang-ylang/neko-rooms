@@ -14,6 +14,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/rs/zerolog/log"
 )
 
 const (
@@ -51,19 +53,93 @@ type keyRecord struct {
 	sessions    map[*session]struct{}
 }
 
-// The registry lock linearizes authorization+registration, revocation and
-// shutdown. A session is registered BEFORE lookup/dial/upgrade can start.
+// The registry lock linearizes authorization+registration, revocation,
+// persistence and shutdown. A session is registered BEFORE lookup/dial/upgrade
+// can start.
 type registry struct {
 	mu     sync.Mutex
 	closed bool
+	dirty  bool
+	now    func() time.Time
+	store  *keyStore
 	byHash map[[sha256.Size]byte]*keyRecord
 	byID   map[string]*keyRecord
 }
 
 func newRegistry() *registry {
-	return &registry{
+	r, err := newRegistryWithStore("")
+	if err != nil {
+		panic(err)
+	}
+	return r
+}
+
+func newRegistryWithStore(storePath string) (*registry, error) {
+	r := &registry{
+		now:    func() time.Time { return time.Now().UTC() },
 		byHash: make(map[[sha256.Size]byte]*keyRecord),
 		byID:   make(map[string]*keyRecord),
+	}
+	if storePath == "" {
+		return r, nil
+	}
+	store, err := newKeyStore(storePath)
+	if err != nil {
+		return nil, err
+	}
+	records, pruned, err := store.load(r.now())
+	if err != nil {
+		return nil, err
+	}
+	if !pruned {
+		if err := store.verifyWritable(); err != nil {
+			return nil, err
+		}
+	}
+	r.store = store
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, record := range records {
+		r.byHash[record.hash] = record
+		r.byID[record.metadata.KeyID] = record
+	}
+	if pruned {
+		if err := r.persistLocked(); err != nil {
+			return nil, err
+		}
+	}
+	for _, record := range records {
+		r.scheduleExpiryLocked(record)
+	}
+	return r, nil
+}
+
+func (r *registry) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byID)
+}
+
+func (r *registry) persistLocked() error {
+	if r.store == nil {
+		r.dirty = false
+		return nil
+	}
+	if err := r.store.save(toPersistedKeys(r.byID)); err != nil {
+		return err
+	}
+	r.dirty = false
+	return nil
+}
+
+func (r *registry) persistOrMarkDirtyLocked() {
+	if r.store == nil {
+		return
+	}
+	if err := r.persistLocked(); err != nil {
+		r.dirty = true
+		log.Error().Err(err).Msg("failed to persist agent keys")
 	}
 }
 
@@ -73,7 +149,7 @@ func (r *registry) issue(room, label string, ttl int, sliding bool) (KeyMetadata
 		return KeyMetadata{}, "", err
 	}
 	token := base64.RawURLEncoding.EncodeToString(random[:32])
-	now := time.Now().UTC()
+	now := r.now()
 	record := &keyRecord{
 		metadata: KeyMetadata{
 			KeyID:      hex.EncodeToString(random[32:]),
@@ -96,6 +172,11 @@ func (r *registry) issue(room, label string, ttl int, sliding bool) (KeyMetadata
 	}
 	r.byHash[record.hash] = record
 	r.byID[record.metadata.KeyID] = record
+	if err := r.persistLocked(); err != nil {
+		delete(r.byHash, record.hash)
+		delete(r.byID, record.metadata.KeyID)
+		return KeyMetadata{}, "", err
+	}
 	r.scheduleExpiryLocked(record)
 	return record.metadata, token, nil
 }
@@ -106,15 +187,18 @@ func (r *registry) scheduleExpiryLocked(record *keyRecord) {
 	}
 	record.timerGen++
 	gen := record.timerGen
-	wait := time.Until(record.metadata.ExpiresAt)
+	wait := record.metadata.ExpiresAt.Sub(r.now())
 	if wait < 0 {
 		wait = 0
 	}
 	record.timer = time.AfterFunc(wait, func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
+		if r.closed {
+			return
+		}
 		if r.byID[record.metadata.KeyID] == record && record.timerGen == gen {
-			r.invalidateLocked(record)
+			r.invalidateAndPersistLocked(record)
 		}
 	})
 }
@@ -126,9 +210,9 @@ func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord,
 	if token == "" || record == nil || r.closed {
 		return nil, nil, errUnauthorized
 	}
-	now := time.Now().UTC()
+	now := r.now()
 	if !now.Before(record.metadata.ExpiresAt) {
-		r.invalidateLocked(record)
+		r.invalidateAndPersistLocked(record)
 		return nil, nil, errUnauthorized
 	}
 	if record.metadata.RoomName != room {
@@ -137,10 +221,12 @@ func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord,
 	usedAt := now
 	record.metadata.AccessCount++
 	record.metadata.LastUsedAt = &usedAt
+	r.dirty = true
 	if record.metadata.Sliding {
 		record.metadata.ExpiresAt = now.Add(time.Duration(record.metadata.TTLSeconds) * time.Second)
 		record.lastRenewed = now
 		r.scheduleExpiryLocked(record)
+		r.persistOrMarkDirtyLocked()
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s := &session{ctx: ctx, cancel: cancel}
@@ -157,9 +243,9 @@ func (r *registry) inspect(token, room string) (KeyMetadata, error) {
 	if token == "" || record == nil || r.closed {
 		return KeyMetadata{}, errUnauthorized
 	}
-	now := time.Now().UTC()
+	now := r.now()
 	if !now.Before(record.metadata.ExpiresAt) {
-		r.invalidateLocked(record)
+		r.invalidateAndPersistLocked(record)
 		return KeyMetadata{}, errUnauthorized
 	}
 	if record.metadata.RoomName != room {
@@ -178,15 +264,20 @@ func (r *registry) updateLabelByToken(token, room, label string) (KeyMetadata, e
 	if token == "" || record == nil || r.closed {
 		return KeyMetadata{}, errUnauthorized
 	}
-	now := time.Now().UTC()
+	now := r.now()
 	if !now.Before(record.metadata.ExpiresAt) {
-		r.invalidateLocked(record)
+		r.invalidateAndPersistLocked(record)
 		return KeyMetadata{}, errUnauthorized
 	}
 	if record.metadata.RoomName != room {
 		return KeyMetadata{}, errWrongRoom
 	}
+	prevLabel := record.metadata.Label
 	record.metadata.Label = label
+	if err := r.persistLocked(); err != nil {
+		record.metadata.Label = prevLabel
+		return KeyMetadata{}, err
+	}
 	return snapshotMetadataLocked(record), nil
 }
 
@@ -211,14 +302,15 @@ func (r *registry) touch(record *keyRecord) {
 	if r.closed || r.byID[record.metadata.KeyID] != record {
 		return
 	}
-	now := time.Now().UTC()
+	now := r.now()
 	if !now.Before(record.metadata.ExpiresAt) {
-		r.invalidateLocked(record)
+		r.invalidateAndPersistLocked(record)
 		return
 	}
 	usedAt := now
 	record.metadata.AccessCount++
 	record.metadata.LastUsedAt = &usedAt
+	r.dirty = true
 	if !record.metadata.Sliding {
 		return
 	}
@@ -233,6 +325,7 @@ func (r *registry) touch(record *keyRecord) {
 	record.metadata.ExpiresAt = now.Add(ttl)
 	record.lastRenewed = now
 	r.scheduleExpiryLocked(record)
+	r.persistOrMarkDirtyLocked()
 }
 
 func (r *registry) update(room, keyID string, ttlSeconds *int, sliding *bool) (KeyMetadata, error) {
@@ -245,16 +338,17 @@ func (r *registry) update(room, keyID string, ttlSeconds *int, sliding *bool) (K
 	if record == nil || record.metadata.RoomName != room {
 		return KeyMetadata{}, errKeyNotFound
 	}
-	now := time.Now().UTC()
+	now := r.now()
 	if !now.Before(record.metadata.ExpiresAt) {
-		r.invalidateLocked(record)
+		r.invalidateAndPersistLocked(record)
 		return KeyMetadata{}, errKeyNotFound
 	}
+	prevMeta := record.metadata
+	prevLastRenewed := record.lastRenewed
 	if ttlSeconds != nil {
 		record.metadata.TTLSeconds = *ttlSeconds
 		record.metadata.ExpiresAt = now.Add(time.Duration(*ttlSeconds) * time.Second)
 		record.lastRenewed = now
-		r.scheduleExpiryLocked(record)
 	}
 	if sliding != nil {
 		wasSliding := record.metadata.Sliding
@@ -262,6 +356,14 @@ func (r *registry) update(room, keyID string, ttlSeconds *int, sliding *bool) (K
 		if !wasSliding && *sliding && ttlSeconds == nil {
 			record.lastRenewed = time.Time{}
 		}
+	}
+	if err := r.persistLocked(); err != nil {
+		record.metadata = prevMeta
+		record.lastRenewed = prevLastRenewed
+		return KeyMetadata{}, err
+	}
+	if ttlSeconds != nil {
+		r.scheduleExpiryLocked(record)
 	}
 	return snapshotMetadataLocked(record), nil
 }
@@ -288,17 +390,25 @@ func (r *registry) release(record *keyRecord, s *session) {
 func (r *registry) list(room string) []KeyMetadata {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now().UTC()
+	if r.closed {
+		return []KeyMetadata{}
+	}
+	now := r.now()
 	keys := make([]KeyMetadata, 0)
+	expired := false
 	for _, record := range r.byID {
 		if !now.Before(record.metadata.ExpiresAt) {
-			r.invalidateLocked(record)
+			r.invalidateMemoryLocked(record)
+			expired = true
 			continue
 		}
 		if record.metadata.RoomName != room {
 			continue
 		}
 		keys = append(keys, snapshotMetadataLocked(record))
+	}
+	if expired {
+		r.persistOrMarkDirtyLocked()
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if !keys[i].CreatedAt.Equal(keys[j].CreatedAt) {
@@ -312,14 +422,22 @@ func (r *registry) list(room string) []KeyMetadata {
 func (r *registry) listAll() []KeyMetadata {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now().UTC()
+	if r.closed {
+		return []KeyMetadata{}
+	}
+	now := r.now()
 	keys := make([]KeyMetadata, 0, len(r.byID))
+	expired := false
 	for _, record := range r.byID {
 		if !now.Before(record.metadata.ExpiresAt) {
-			r.invalidateLocked(record)
+			r.invalidateMemoryLocked(record)
+			expired = true
 			continue
 		}
 		keys = append(keys, snapshotMetadataLocked(record))
+	}
+	if expired {
+		r.persistOrMarkDirtyLocked()
 	}
 	sort.Slice(keys, func(i, j int) bool {
 		if !keys[i].CreatedAt.Equal(keys[j].CreatedAt) {
@@ -333,11 +451,14 @@ func (r *registry) listAll() []KeyMetadata {
 func (r *registry) revoke(room, keyID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return false
+	}
 	record := r.byID[keyID]
 	if record == nil || record.metadata.RoomName != room {
 		return false
 	}
-	r.invalidateLocked(record)
+	r.invalidateAndPersistLocked(record)
 	return true
 }
 
@@ -351,8 +472,8 @@ func (r *registry) hasKey(keyID string) bool {
 	if record == nil {
 		return false
 	}
-	if !time.Now().Before(record.metadata.ExpiresAt) {
-		r.invalidateLocked(record)
+	if !r.now().Before(record.metadata.ExpiresAt) {
+		r.invalidateAndPersistLocked(record)
 		return false
 	}
 	return true
@@ -361,7 +482,7 @@ func (r *registry) hasKey(keyID string) bool {
 // Closing uses net.Conn.Close, not a WebSocket closing handshake: it cannot
 // wait for an agent to cooperate. Keep the lock until both sockets are closed,
 // so a concurrent DELETE/shutdown cannot return ahead of an earlier closer.
-func (r *registry) invalidateLocked(record *keyRecord) {
+func (r *registry) invalidateMemoryLocked(record *keyRecord) {
 	delete(r.byHash, record.hash)
 	delete(r.byID, record.metadata.KeyID)
 	record.timerGen++
@@ -374,12 +495,36 @@ func (r *registry) invalidateLocked(record *keyRecord) {
 	}
 }
 
+func (r *registry) invalidateAndPersistLocked(record *keyRecord) {
+	r.invalidateMemoryLocked(record)
+	r.persistOrMarkDirtyLocked()
+}
+
+// shutdown flushes any dirty metadata snapshot (e.g. AccessCount/LastUsedAt)
+// and closes open hijacked sockets + timers in memory WITHOUT removing active
+// persisted keys from disk.
 func (r *registry) shutdown() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return
+	}
 	r.closed = true
+	now := r.now()
+	expired := false
 	for _, record := range r.byID {
-		r.invalidateLocked(record)
+		if !now.Before(record.metadata.ExpiresAt) {
+			r.invalidateMemoryLocked(record)
+			expired = true
+		}
+	}
+	if r.store != nil && (r.dirty || expired) {
+		if err := r.persistLocked(); err != nil {
+			log.Error().Err(err).Msg("failed to flush persistent agent keys on shutdown")
+		}
+	}
+	for _, record := range r.byID {
+		r.invalidateMemoryLocked(record)
 	}
 }
 

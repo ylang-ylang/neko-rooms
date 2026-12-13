@@ -312,7 +312,7 @@
         <span>Active Agent keys (0)</span>
       </div>
       <span class="agent-keys-empty-hint text-caption grey--text text--lighten-1">
-        Approved temporary keys appear automatically under their room. Restarting Manager clears temporary keys.
+        Approved temporary keys appear automatically under their room and persist across Manager restarts until expired or revoked.
       </span>
     </div>
 

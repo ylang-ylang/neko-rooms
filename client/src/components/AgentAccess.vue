@@ -4,7 +4,7 @@
       <v-card-title class="headline text-break">Agent · {{ roomName }}</v-card-title>
       <v-card-text>
         <v-alert type="info" outlined dense class="mb-4">
-          Zero keys in chat: paste this short prompt to your Agent, wait for its verification code below, and tap Approve. Restarting Manager invalidates all temporary keys.
+          Zero keys in chat: paste this short prompt to your Agent, wait for its verification code below, and tap Approve. Approved keys persist across Manager restarts until expired or revoked.
         </v-alert>
 
         <section class="mb-5" aria-label="Agent instructions">

@@ -550,6 +550,7 @@ test('RoomsList polls global pending requests and active keys, attaches sub-rows
   const emptyBar = afterRevokeRendered.find(node => node.data?.staticClass?.includes('agent-keys-empty-bar'))
   assert.ok(emptyBar, 'expected Active Agent keys (0) status bar when no active keys remain')
   assert.match(text(emptyBar), /Active Agent keys \(0\)/)
+  assert.match(text(emptyBar), /persist across Manager restarts until expired or revoked/)
 
   // Destroy cleans up polling timer
   instance.$destroy()
