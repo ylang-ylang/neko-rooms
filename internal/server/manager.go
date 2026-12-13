@@ -83,8 +83,16 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 				}
 				return true
 			},
-			AllowedMethods:   []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-			AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
+			AllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+			AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
+			ExposedHeaders: []string{
+				"X-Neko-Agent-Identity-Kind",
+				"X-Neko-Agent-Id",
+				"X-Neko-Agent-Room",
+				"X-Neko-Agent-Label",
+				"X-Neko-Agent-Edit-Url",
+				"X-Neko-Agent-Notice",
+			},
 			AllowCredentials: true,
 			MaxAge:           300, // Maximum value not ignored by any of major browsers
 		}))
@@ -194,7 +202,8 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 	router.HandleFunc("/rooms/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
 		rest := chi.URLParam(r, "*")
 		if rest == "json" || strings.HasPrefix(rest, "json/") || strings.HasPrefix(rest, "devtools/") ||
-			rest == "agent/requests" || strings.HasPrefix(rest, "agent/requests/") {
+			rest == "agent/requests" || strings.HasPrefix(rest, "agent/requests/") ||
+			rest == "agent/me" {
 			agentHandler.ServeHTTP(w, r)
 			return
 		}

@@ -44,11 +44,12 @@ var (
 type requestStatus string
 
 const (
-	requestStatusPending  requestStatus = "pending"
-	requestStatusApproved requestStatus = "approved"
-	requestStatusDenied   requestStatus = "denied"
-	requestStatusExpired  requestStatus = "expired"
-	requestStatusConsumed requestStatus = "consumed"
+	requestStatusPending   requestStatus = "pending"
+	requestStatusApproved  requestStatus = "approved"
+	requestStatusDenied    requestStatus = "denied"
+	requestStatusExpired   requestStatus = "expired"
+	requestStatusConsumed  requestStatus = "consumed"
+	requestStatusCancelled requestStatus = "cancelled"
 )
 
 // PendingRequestMetadata deliberately omits poll_token, its hash, and any pickup secret.
@@ -65,6 +66,7 @@ type PendingRequestMetadata struct {
 
 type approvedPickup struct {
 	keyID           string
+	label           string
 	token           string
 	cdpURL          string
 	approvedAt      time.Time
@@ -372,6 +374,7 @@ func (s *approvalStore) approve(
 	}
 	pickup := &approvedPickup{
 		keyID:           metadata.KeyID,
+		label:           metadata.Label,
 		token:           token,
 		cdpURL:          cdpURL,
 		approvedAt:      now,
@@ -379,8 +382,9 @@ func (s *approvalStore) approve(
 		pickupExpiresAt: pickupExpires,
 		ttlSeconds:      metadata.TTLSeconds,
 		sliding:         metadata.Sliding,
-		instructions:    agentPrompt(cdpURL, token, metadata.ExpiresAt, metadata.TTLSeconds, metadata.Sliding),
+		instructions:    agentPrompt(cdpURL, token, metadata.Label, metadata.ExpiresAt, metadata.TTLSeconds, metadata.Sliding),
 	}
+	rec.label = metadata.Label
 	rec.status = requestStatusApproved
 	rec.pickup = pickup
 	s.schedulePickupTimerLocked(rec, pickup, now)
@@ -413,16 +417,40 @@ func (s *approvalStore) deny(roomName, requestID string) error {
 }
 
 type pollResult struct {
-	status       requestStatus
-	requestID    string
-	userCode     string
-	roomName     string
-	cdpURL       string
-	token        string
-	expiresAt    time.Time
-	ttlSeconds   int
-	sliding      bool
-	instructions string
+	status              requestStatus
+	requestID           string
+	userCode            string
+	roomName            string
+	label               string
+	requestedTTLSeconds int
+	requestedSliding    bool
+	keyID               string
+	cdpURL              string
+	token               string
+	expiresAt           time.Time
+	ttlSeconds          int
+	sliding             bool
+	instructions        string
+}
+
+func (s *approvalStore) authenticate(roomName, requestID, pollToken string) error {
+	if pollToken == "" {
+		return errUnauthorized
+	}
+	tokenHash := sha256.Sum256([]byte(pollToken))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errUnauthorized
+	}
+	s.pruneLocked(s.now())
+
+	rec := s.records[requestID]
+	if rec == nil || rec.roomName != roomName || subtle.ConstantTimeCompare(rec.pollTokenHash[:], tokenHash[:]) != 1 {
+		return errUnauthorized
+	}
+	return nil
 }
 
 func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registry) (pollResult, error) {
@@ -447,10 +475,14 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 	switch rec.status {
 	case requestStatusPending:
 		return pollResult{
-			status:    requestStatusPending,
-			requestID: rec.id,
-			userCode:  rec.userCode,
-			expiresAt: rec.expiresAt,
+			status:              requestStatusPending,
+			requestID:           rec.id,
+			userCode:            rec.userCode,
+			roomName:            rec.roomName,
+			label:               rec.label,
+			requestedTTLSeconds: rec.requestedTTLSeconds,
+			requestedSliding:    rec.requestedSliding,
+			expiresAt:           rec.expiresAt,
 		}, nil
 	case requestStatusDenied:
 		// Mark consumed after reporting so subsequent polls receive 410 Gone.
@@ -459,6 +491,8 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 		return pollResult{
 			status:    requestStatusDenied,
 			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
 		}, nil
 	case requestStatusApproved:
 		pickup := rec.pickup
@@ -469,12 +503,16 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 			return pollResult{
 				status:    requestStatusExpired,
 				requestID: rec.id,
+				roomName:  rec.roomName,
+				label:     rec.label,
 			}, nil
 		}
 		res := pollResult{
 			status:       requestStatusApproved,
 			requestID:    rec.id,
 			roomName:     rec.roomName,
+			keyID:        pickup.keyID,
+			label:        pickup.label,
 			cdpURL:       pickup.cdpURL,
 			token:        pickup.token,
 			expiresAt:    pickup.expiresAt,
@@ -487,15 +525,163 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 		rec.status = requestStatusConsumed
 		rec.retentionUntil = now.Add(terminalRetention)
 		return res, nil
+	case requestStatusCancelled:
+		return pollResult{
+			status:    requestStatusCancelled,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}, nil
 	case requestStatusExpired:
 		return pollResult{
 			status:    requestStatusExpired,
 			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
 		}, nil
 	default:
 		return pollResult{
 			status:    requestStatusConsumed,
 			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}, nil
+	}
+}
+
+func (s *approvalStore) cancel(roomName, requestID, pollToken string, reg *registry) (pollResult, bool, error) {
+	if pollToken == "" {
+		return pollResult{}, false, errUnauthorized
+	}
+	tokenHash := sha256.Sum256([]byte(pollToken))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return pollResult{}, false, errUnauthorized
+	}
+	now := s.now()
+	s.pruneLocked(now)
+
+	rec := s.records[requestID]
+	if rec == nil || rec.roomName != roomName || subtle.ConstantTimeCompare(rec.pollTokenHash[:], tokenHash[:]) != 1 {
+		return pollResult{}, false, errUnauthorized
+	}
+
+	switch rec.status {
+	case requestStatusPending:
+		rec.status = requestStatusCancelled
+		rec.retentionUntil = now.Add(terminalRetention)
+		return pollResult{
+			status:    requestStatusCancelled,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}, true, nil
+	case requestStatusApproved:
+		pickup := rec.pickup
+		if pickup == nil || !reg.hasKey(pickup.keyID) {
+			rec.wipePickupLocked()
+			rec.status = requestStatusExpired
+			rec.retentionUntil = now.Add(terminalRetention)
+			return pollResult{
+				status:    requestStatusExpired,
+				requestID: rec.id,
+				roomName:  rec.roomName,
+				label:     rec.label,
+			}, false, nil
+		}
+		return pollResult{
+			status:    requestStatusApproved,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			keyID:     pickup.keyID,
+			label:     pickup.label,
+			cdpURL:    pickup.cdpURL,
+		}, false, nil
+	default:
+		return pollResult{
+			status:    rec.status,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}, false, nil
+	}
+}
+
+func (s *approvalStore) updatePending(
+	roomName, requestID, pollToken string,
+	label *string,
+	ttl *int,
+	sliding *bool,
+	reg *registry,
+) (pollResult, error) {
+	if pollToken == "" {
+		return pollResult{}, errUnauthorized
+	}
+	tokenHash := sha256.Sum256([]byte(pollToken))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return pollResult{}, errUnauthorized
+	}
+	now := s.now()
+	s.pruneLocked(now)
+
+	rec := s.records[requestID]
+	if rec == nil || rec.roomName != roomName || subtle.ConstantTimeCompare(rec.pollTokenHash[:], tokenHash[:]) != 1 {
+		return pollResult{}, errUnauthorized
+	}
+
+	switch rec.status {
+	case requestStatusPending:
+		if label != nil {
+			rec.label = *label
+		}
+		if ttl != nil {
+			rec.requestedTTLSeconds = *ttl
+		}
+		if sliding != nil {
+			rec.requestedSliding = *sliding
+		}
+		return pollResult{
+			status:              requestStatusPending,
+			requestID:           rec.id,
+			userCode:            rec.userCode,
+			roomName:            rec.roomName,
+			label:               rec.label,
+			requestedTTLSeconds: rec.requestedTTLSeconds,
+			requestedSliding:    rec.requestedSliding,
+			expiresAt:           rec.expiresAt,
+		}, nil
+	case requestStatusApproved:
+		pickup := rec.pickup
+		if pickup == nil || !reg.hasKey(pickup.keyID) {
+			rec.wipePickupLocked()
+			rec.status = requestStatusExpired
+			rec.retentionUntil = now.Add(terminalRetention)
+			return pollResult{
+				status:    requestStatusExpired,
+				requestID: rec.id,
+				roomName:  rec.roomName,
+				label:     rec.label,
+			}, nil
+		}
+		return pollResult{
+			status:    requestStatusApproved,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			keyID:     pickup.keyID,
+			label:     pickup.label,
+			cdpURL:    pickup.cdpURL,
+		}, nil
+	default:
+		return pollResult{
+			status:    rec.status,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
 		}, nil
 	}
 }
@@ -507,10 +693,12 @@ func (s *approvalStore) syncPickupForKey(meta KeyMetadata) {
 	for _, rec := range s.records {
 		if rec.status == requestStatusApproved && rec.pickup != nil && rec.pickup.keyID == meta.KeyID {
 			pickup := rec.pickup
+			rec.label = meta.Label
+			pickup.label = meta.Label
 			pickup.expiresAt = meta.ExpiresAt
 			pickup.ttlSeconds = meta.TTLSeconds
 			pickup.sliding = meta.Sliding
-			pickup.instructions = agentPrompt(pickup.cdpURL, pickup.token, meta.ExpiresAt, meta.TTLSeconds, meta.Sliding)
+			pickup.instructions = agentPrompt(pickup.cdpURL, pickup.token, meta.Label, meta.ExpiresAt, meta.TTLSeconds, meta.Sliding)
 			pickupExpires := pickup.approvedAt.Add(s.pickupTTL)
 			if meta.ExpiresAt.Before(pickupExpires) {
 				pickupExpires = meta.ExpiresAt
@@ -610,8 +798,12 @@ func shortDevicePrompt(roomName, requestURL string) string {
 	)
 }
 
-func requestPollingInstructions(roomName, userCode, approvalURL, pollURL, pollToken string) string {
-	return fmt.Sprintf(`Approval required for Neko room %q.
+func requestPollingInstructions(roomName, label, userCode, approvalURL, pollURL, pollToken string) string {
+	displayLabel := label
+	if displayLabel == "" {
+		displayLabel = "(unset)"
+	}
+	return fmt.Sprintf(`Approval required for Neko room %q (current identity label: %s).
 1. Send the user ONLY this verification code and approval link:
    Verification code: %s
    Approval link: %s
@@ -619,7 +811,13 @@ func requestPollingInstructions(roomName, userCode, approvalURL, pollURL, pollTo
    NEVER share poll_token, Authorization headers, or any received bearer token in chat or logs.
 2. Poll GET %s every %d seconds with header:
    Authorization: Bearer %s
-3. Keep polling while status is "pending". Stop on "approved" (HTTP 200), "denied" (HTTP 200), or HTTP 410 (expired/consumed).
-4. When "approved", save the one-time response locally (it cannot be retrieved a second time) and follow the returned CDP instructions.`,
-		roomName, userCode, approvalURL, userCode, pollURL, pollIntervalSeconds, pollToken)
+3. Keep polling while status is "pending". Stop on "approved" (HTTP 200), "denied" (HTTP 200), or HTTP 410 (expired/consumed/cancelled).
+4. To edit this pending request in place (without creating a duplicate request), send PATCH %s with Authorization: Bearer %s and JSON containing any of "label", "ttl_seconds", or "sliding".
+5. To withdraw this pending request, send DELETE %s with Authorization: Bearer %s.
+6. Every API response returns your current identity in agent_identity and X-Neko-Agent-* headers.
+7. When "approved", save the one-time response locally (it cannot be retrieved a second time) and follow the returned CDP instructions.`,
+		roomName, displayLabel, userCode, approvalURL, userCode,
+		pollURL, pollIntervalSeconds, pollToken,
+		pollURL, pollToken,
+		pollURL, pollToken)
 }

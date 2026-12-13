@@ -148,6 +148,57 @@ func (r *registry) acquire(ctx context.Context, token, room string) (*keyRecord,
 	return record, s, nil
 }
 
+// inspect verifies an active temporary bearer token and room match without
+// incrementing AccessCount, updating LastUsedAt, or triggering sliding renewal.
+func (r *registry) inspect(token, room string) (KeyMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	record := r.byHash[sha256.Sum256([]byte(token))]
+	if token == "" || record == nil || r.closed {
+		return KeyMetadata{}, errUnauthorized
+	}
+	now := time.Now().UTC()
+	if !now.Before(record.metadata.ExpiresAt) {
+		r.invalidateLocked(record)
+		return KeyMetadata{}, errUnauthorized
+	}
+	if record.metadata.RoomName != room {
+		return KeyMetadata{}, errWrongRoom
+	}
+	return snapshotMetadataLocked(record), nil
+}
+
+// updateLabelByToken updates only the key's label after verifying the active
+// bearer token and room match, without renewing sliding TTL or incrementing
+// AccessCount.
+func (r *registry) updateLabelByToken(token, room, label string) (KeyMetadata, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	record := r.byHash[sha256.Sum256([]byte(token))]
+	if token == "" || record == nil || r.closed {
+		return KeyMetadata{}, errUnauthorized
+	}
+	now := time.Now().UTC()
+	if !now.Before(record.metadata.ExpiresAt) {
+		r.invalidateLocked(record)
+		return KeyMetadata{}, errUnauthorized
+	}
+	if record.metadata.RoomName != room {
+		return KeyMetadata{}, errWrongRoom
+	}
+	record.metadata.Label = label
+	return snapshotMetadataLocked(record), nil
+}
+
+func (r *registry) metadataOf(record *keyRecord) KeyMetadata {
+	if record == nil {
+		return KeyMetadata{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return record.metadata
+}
+
 // touch records active client-to-upstream WebSocket CDP message activity and,
 // for sliding keys, extends expiry with throttling so high-frequency frames do
 // not spam timer resets.

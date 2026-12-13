@@ -163,6 +163,22 @@ func parseStrictBool(raw json.RawMessage, field string) (bool, error) {
 	return false, fmt.Errorf("%s must be a boolean", field)
 }
 
+func parseStrictLabel(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", errors.New("label must be a non-empty string")
+	}
+	var rawLabel string
+	if err := json.Unmarshal(trimmed, &rawLabel); err != nil {
+		return "", errors.New("label must be a non-empty string")
+	}
+	cleaned := sanitizeLabel(rawLabel)
+	if cleaned == "" {
+		return "", errors.New("label must be a non-empty string")
+	}
+	return cleaned, nil
+}
+
 func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	if err != nil {
@@ -336,20 +352,25 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pollURL := base.String() + "agent/requests/" + meta.RequestID
+	identity := m.pendingRequestIdentityWithBase(base.String(), room, meta.RequestID, meta.Label, requestStatusPending)
+	setAgentIdentityHeaders(w.Header(), identity)
 	writeJSON(w, http.StatusCreated, struct {
-		RequestID           string    `json:"request_id"`
-		UserCode            string    `json:"user_code"`
-		ApprovalURL         string    `json:"approval_url"`
-		PollToken           string    `json:"poll_token"`
-		PollURL             string    `json:"poll_url"`
-		PollIntervalSeconds int       `json:"poll_interval_seconds"`
-		RequestedTTLSeconds int       `json:"requested_ttl_seconds"`
-		RequestedSliding    bool      `json:"requested_sliding"`
-		ExpiresAt           time.Time `json:"expires_at"`
-		Instructions        string    `json:"instructions"`
+		RequestID           string        `json:"request_id"`
+		UserCode            string        `json:"user_code"`
+		Label               string        `json:"label"`
+		ApprovalURL         string        `json:"approval_url"`
+		PollToken           string        `json:"poll_token"`
+		PollURL             string        `json:"poll_url"`
+		PollIntervalSeconds int           `json:"poll_interval_seconds"`
+		RequestedTTLSeconds int           `json:"requested_ttl_seconds"`
+		RequestedSliding    bool          `json:"requested_sliding"`
+		ExpiresAt           time.Time     `json:"expires_at"`
+		Instructions        string        `json:"instructions"`
+		AgentIdentity       AgentIdentity `json:"agent_identity"`
 	}{
 		RequestID:           meta.RequestID,
 		UserCode:            meta.UserCode,
+		Label:               meta.Label,
 		ApprovalURL:         approvalLink,
 		PollToken:           pollToken,
 		PollURL:             pollURL,
@@ -357,16 +378,26 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		RequestedTTLSeconds: meta.RequestedTTLSeconds,
 		RequestedSliding:    meta.RequestedSliding,
 		ExpiresAt:           meta.ExpiresAt,
-		Instructions:        requestPollingInstructions(room, meta.UserCode, approvalLink, pollURL, pollToken),
+		Instructions:        requestPollingInstructions(room, meta.Label, meta.UserCode, approvalLink, pollURL, pollToken),
+		AgentIdentity:       identity,
 	})
 }
 
-func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requestID string) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		http.Error(w, "polling an approval request requires GET", http.StatusMethodNotAllowed)
-		return
+func (m *Manager) handleRequestItem(w http.ResponseWriter, r *http.Request, requestID string) {
+	switch r.Method {
+	case http.MethodGet:
+		m.handlePollRequest(w, r, requestID)
+	case http.MethodPatch:
+		m.handleUpdateRequest(w, r, requestID)
+	case http.MethodDelete:
+		m.handleCancelRequest(w, r, requestID)
+	default:
+		w.Header().Set("Allow", "GET, PATCH, DELETE")
+		http.Error(w, "approval request endpoint requires GET, PATCH, or DELETE", http.StatusMethodNotAllowed)
 	}
+}
+
+func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requestID string) {
 	pollToken, ok := extractBearerToken(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
@@ -382,58 +413,369 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 	}
 	switch res.status {
 	case requestStatusPending:
+		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, requestStatusPending)
+		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusOK, struct {
 			Status              requestStatus `json:"status"`
 			RequestID           string        `json:"request_id"`
 			UserCode            string        `json:"user_code"`
+			Label               string        `json:"label"`
+			RequestedTTLSeconds int           `json:"requested_ttl_seconds"`
+			RequestedSliding    bool          `json:"requested_sliding"`
 			ExpiresAt           time.Time     `json:"expires_at"`
 			PollIntervalSeconds int           `json:"poll_interval_seconds"`
+			AgentIdentity       AgentIdentity `json:"agent_identity"`
 		}{
 			Status:              res.status,
 			RequestID:           res.requestID,
 			UserCode:            res.userCode,
+			Label:               res.label,
+			RequestedTTLSeconds: res.requestedTTLSeconds,
+			RequestedSliding:    res.requestedSliding,
 			ExpiresAt:           res.expiresAt,
 			PollIntervalSeconds: pollIntervalSeconds,
+			AgentIdentity:       identity,
 		})
 	case requestStatusDenied:
+		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, requestStatusDenied)
+		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusOK, struct {
-			Status    requestStatus `json:"status"`
-			RequestID string        `json:"request_id"`
+			Status        requestStatus `json:"status"`
+			RequestID     string        `json:"request_id"`
+			AgentIdentity AgentIdentity `json:"agent_identity"`
 		}{
-			Status:    res.status,
-			RequestID: res.requestID,
+			Status:        res.status,
+			RequestID:     res.requestID,
+			AgentIdentity: identity,
 		})
 	case requestStatusApproved:
+		base := res.cdpURL
+		if base == "" {
+			base = m.roomBaseString(r, res.roomName)
+		}
+		identity := m.activeKeyIdentityWithBase(base, res.roomName, res.keyID, res.label)
+		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusOK, struct {
-			Status       requestStatus `json:"status"`
-			RequestID    string        `json:"request_id"`
-			RoomName     string        `json:"room_name"`
-			CDPURL       string        `json:"cdp_url"`
-			Token        string        `json:"token"`
-			ExpiresAt    time.Time     `json:"expires_at"`
-			TTLSeconds   int           `json:"ttl_seconds"`
-			Sliding      bool          `json:"sliding"`
-			Instructions string        `json:"instructions"`
+			Status        requestStatus `json:"status"`
+			RequestID     string        `json:"request_id"`
+			KeyID         string        `json:"key_id"`
+			RoomName      string        `json:"room_name"`
+			Label         string        `json:"label"`
+			CDPURL        string        `json:"cdp_url"`
+			Token         string        `json:"token"`
+			ExpiresAt     time.Time     `json:"expires_at"`
+			TTLSeconds    int           `json:"ttl_seconds"`
+			Sliding       bool          `json:"sliding"`
+			Instructions  string        `json:"instructions"`
+			AgentIdentity AgentIdentity `json:"agent_identity"`
 		}{
-			Status:       res.status,
-			RequestID:    res.requestID,
-			RoomName:     res.roomName,
-			CDPURL:       res.cdpURL,
-			Token:        res.token,
-			ExpiresAt:    res.expiresAt,
-			TTLSeconds:   res.ttlSeconds,
-			Sliding:      res.sliding,
-			Instructions: res.instructions,
+			Status:        res.status,
+			RequestID:     res.requestID,
+			KeyID:         res.keyID,
+			RoomName:      res.roomName,
+			Label:         res.label,
+			CDPURL:        res.cdpURL,
+			Token:         res.token,
+			ExpiresAt:     res.expiresAt,
+			TTLSeconds:    res.ttlSeconds,
+			Sliding:       res.sliding,
+			Instructions:  res.instructions,
+			AgentIdentity: identity,
 		})
 	default:
+		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, res.status)
+		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusGone, struct {
-			Status    requestStatus `json:"status"`
-			RequestID string        `json:"request_id"`
+			Status        requestStatus `json:"status"`
+			RequestID     string        `json:"request_id"`
+			AgentIdentity AgentIdentity `json:"agent_identity"`
 		}{
-			Status:    res.status,
-			RequestID: res.requestID,
+			Status:        res.status,
+			RequestID:     res.requestID,
+			AgentIdentity: identity,
 		})
 	}
+}
+
+func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, requestID string) {
+	pollToken, ok := extractBearerToken(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	room := chi.URLParam(r, "roomName")
+	if err := m.approvals.authenticate(room, requestID, pollToken); err != nil {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "unable to read request body", http.StatusBadRequest)
+		return
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		http.Error(w, "expected a JSON object with at least one of label, ttl_seconds, or sliding", http.StatusBadRequest)
+		return
+	}
+	var payload *struct {
+		Label      json.RawMessage `json:"label"`
+		TTLSeconds json.RawMessage `json:"ttl_seconds"`
+		Sliding    json.RawMessage `json:"sliding"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil || payload == nil {
+		http.Error(w, "expected a JSON object with optional label, ttl_seconds, and sliding", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		http.Error(w, "expected a single JSON object", http.StatusBadRequest)
+		return
+	}
+	if payload.Label == nil && payload.TTLSeconds == nil && payload.Sliding == nil {
+		http.Error(w, "at least one of label, ttl_seconds, or sliding is required", http.StatusBadRequest)
+		return
+	}
+	var labelUpdate *string
+	var ttlUpdate *int
+	var slidingUpdate *bool
+	if payload.Label != nil {
+		label, err := parseStrictLabel(payload.Label)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		labelUpdate = &label
+	}
+	if payload.TTLSeconds != nil {
+		seconds, err := parseStrictTTL(payload.TTLSeconds)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ttlUpdate = &seconds
+	}
+	if payload.Sliding != nil {
+		sliding, err := parseStrictBool(payload.Sliding, "sliding")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		slidingUpdate = &sliding
+	}
+	res, err := m.approvals.updatePending(room, requestID, pollToken, labelUpdate, ttlUpdate, slidingUpdate, m.registry)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	switch res.status {
+	case requestStatusPending:
+		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, requestStatusPending)
+		setAgentIdentityHeaders(w.Header(), identity)
+		writeJSON(w, http.StatusOK, struct {
+			Status              requestStatus `json:"status"`
+			RequestID           string        `json:"request_id"`
+			UserCode            string        `json:"user_code"`
+			Label               string        `json:"label"`
+			RequestedTTLSeconds int           `json:"requested_ttl_seconds"`
+			RequestedSliding    bool          `json:"requested_sliding"`
+			ExpiresAt           time.Time     `json:"expires_at"`
+			PollIntervalSeconds int           `json:"poll_interval_seconds"`
+			AgentIdentity       AgentIdentity `json:"agent_identity"`
+		}{
+			Status:              res.status,
+			RequestID:           res.requestID,
+			UserCode:            res.userCode,
+			Label:               res.label,
+			RequestedTTLSeconds: res.requestedTTLSeconds,
+			RequestedSliding:    res.requestedSliding,
+			ExpiresAt:           res.expiresAt,
+			PollIntervalSeconds: pollIntervalSeconds,
+			AgentIdentity:       identity,
+		})
+	case requestStatusApproved:
+		base := res.cdpURL
+		if base == "" {
+			base = m.roomBaseString(r, res.roomName)
+		}
+		identity := m.activeKeyIdentityWithBase(base, res.roomName, res.keyID, res.label)
+		setAgentIdentityHeaders(w.Header(), identity)
+		writeJSON(w, http.StatusConflict, struct {
+			Error         string        `json:"error"`
+			Status        requestStatus `json:"status"`
+			RequestID     string        `json:"request_id"`
+			AgentIdentity AgentIdentity `json:"agent_identity"`
+		}{
+			Error:         fmt.Sprintf("approval request is already approved; poll GET to retrieve the key and update label via PATCH /rooms/%s/agent/me", res.roomName),
+			Status:        res.status,
+			RequestID:     res.requestID,
+			AgentIdentity: identity,
+		})
+	default:
+		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, res.status)
+		setAgentIdentityHeaders(w.Header(), identity)
+		writeJSON(w, http.StatusGone, struct {
+			Status        requestStatus `json:"status"`
+			RequestID     string        `json:"request_id"`
+			AgentIdentity AgentIdentity `json:"agent_identity"`
+		}{
+			Status:        res.status,
+			RequestID:     res.requestID,
+			AgentIdentity: identity,
+		})
+	}
+}
+
+func (m *Manager) handleCancelRequest(w http.ResponseWriter, r *http.Request, requestID string) {
+	pollToken, ok := extractBearerToken(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	room := chi.URLParam(r, "roomName")
+	res, transitioned, err := m.approvals.cancel(room, requestID, pollToken, m.registry)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
+		return
+	}
+	if res.status == requestStatusApproved {
+		base := res.cdpURL
+		if base == "" {
+			base = m.roomBaseString(r, res.roomName)
+		}
+		identity := m.activeKeyIdentityWithBase(base, res.roomName, res.keyID, res.label)
+		setAgentIdentityHeaders(w.Header(), identity)
+		writeJSON(w, http.StatusConflict, struct {
+			Error         string        `json:"error"`
+			Status        requestStatus `json:"status"`
+			RequestID     string        `json:"request_id"`
+			AgentIdentity AgentIdentity `json:"agent_identity"`
+		}{
+			Error:         fmt.Sprintf("approval request is already approved; poll GET for the key or edit label via PATCH /rooms/%s/agent/me", res.roomName),
+			Status:        res.status,
+			RequestID:     res.requestID,
+			AgentIdentity: identity,
+		})
+		return
+	}
+	identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, res.status)
+	setAgentIdentityHeaders(w.Header(), identity)
+	statusCode := http.StatusGone
+	if transitioned {
+		statusCode = http.StatusOK
+	}
+	writeJSON(w, statusCode, struct {
+		Status        requestStatus `json:"status"`
+		RequestID     string        `json:"request_id"`
+		AgentIdentity AgentIdentity `json:"agent_identity"`
+	}{
+		Status:        res.status,
+		RequestID:     res.requestID,
+		AgentIdentity: identity,
+	})
+}
+
+func (m *Manager) handleAgentMe(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodPatch {
+		w.Header().Set("Allow", "GET, PATCH")
+		http.Error(w, "agent identity endpoint requires GET or PATCH", http.StatusMethodNotAllowed)
+		return
+	}
+	token, _ := extractBearerToken(r)
+	room := chi.URLParam(r, "roomName")
+	meta, err := m.registry.inspect(token, room)
+	if err != nil {
+		status := http.StatusUnauthorized
+		if errors.Is(err, errWrongRoom) {
+			status = http.StatusForbidden
+		} else {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	setAgentIdentityHeaders(w.Header(), m.activeKeyIdentity(r, meta))
+	if r.Method == http.MethodPatch {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBodyBytes))
+		if err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "unable to read request body", http.StatusBadRequest)
+			return
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			http.Error(w, "expected a JSON object with label", http.StatusBadRequest)
+			return
+		}
+		var payload *struct {
+			Label json.RawMessage `json:"label"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&payload); err != nil || payload == nil {
+			http.Error(w, "expected a JSON object with only label", http.StatusBadRequest)
+			return
+		}
+		var extra any
+		if err := decoder.Decode(&extra); err != io.EOF {
+			http.Error(w, "expected a single JSON object", http.StatusBadRequest)
+			return
+		}
+		if payload.Label == nil {
+			http.Error(w, "label is required", http.StatusBadRequest)
+			return
+		}
+		label, err := parseStrictLabel(payload.Label)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		meta, err = m.registry.updateLabelByToken(token, room, label)
+		if err != nil {
+			status := http.StatusUnauthorized
+			if errors.Is(err, errWrongRoom) {
+				status = http.StatusForbidden
+			} else {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		m.approvals.syncPickupForKey(meta)
+	}
+	identity := m.activeKeyIdentity(r, meta)
+	setAgentIdentityHeaders(w.Header(), identity)
+	writeJSON(w, http.StatusOK, struct {
+		KeyID         string        `json:"key_id"`
+		RoomName      string        `json:"room_name"`
+		Label         string        `json:"label"`
+		ExpiresAt     time.Time     `json:"expires_at"`
+		TTLSeconds    int           `json:"ttl_seconds"`
+		Sliding       bool          `json:"sliding"`
+		AgentIdentity AgentIdentity `json:"agent_identity"`
+	}{
+		KeyID:         meta.KeyID,
+		RoomName:      meta.RoomName,
+		Label:         meta.Label,
+		ExpiresAt:     meta.ExpiresAt,
+		TTLSeconds:    meta.TTLSeconds,
+		Sliding:       meta.Sliding,
+		AgentIdentity: identity,
+	})
 }
 
 func (m *Manager) listKeys(w http.ResponseWriter, r *http.Request) {
@@ -603,7 +945,12 @@ func firstHeader(value string) string {
 	return strings.TrimSpace(strings.Split(value, ",")[0])
 }
 
-func agentPrompt(cdpURL, token string, expires time.Time, ttlSeconds int, sliding bool) string {
+func agentPrompt(cdpURL, token, label string, expires time.Time, ttlSeconds int, sliding bool) string {
+	displayLabel := label
+	if displayLabel == "" {
+		displayLabel = "(unset)"
+	}
+	meURL := cdpURL + "agent/me"
 	expiryLine := fmt.Sprintf("Expires: %s (UTC) (TTL: %ds, fixed). Connections close when the key expires, is revoked, or Manager restarts.",
 		expires.UTC().Format(time.RFC3339Nano), ttlSeconds)
 	if sliding {
@@ -613,7 +960,13 @@ func agentPrompt(cdpURL, token string, expires time.Time, ttlSeconds int, slidin
 	return fmt.Sprintf(`Connect through CDP to the same Chromium currently displayed in this Neko room. Do not launch a browser.
 CDP URL: %s
 Temporary authentication header: Authorization: Bearer %s
+Current identity label: %s
 %s
+
+Identity inspection & update:
+- Inspect your active key identity: GET %s (Authorization: Bearer %s).
+- Update your label whenever your identity does not match or your task purpose changes: PATCH %s with Authorization: Bearer %s and JSON {"label":"<agent-name>: <brief-task>"} (only label can be edited; TTL/sliding are owner-controlled).
+- Every API and CDP response returns your current identity via agent_identity JSON and/or X-Neko-Agent-* HTTP headers.
 
 Node.js (Playwright):
 const browser = await chromium.connectOverCDP(%q, { headers: { Authorization: %q } });
@@ -631,6 +984,7 @@ When I say "pause", stop and reply "paused". Wait until I explicitly say "resume
 Never send raw CDP Browser.close or close the shared context or pages. Do not use cleanup that closes the shared browser. When finished, stop and wait for me to revoke the temporary key.
 NEVER echo, print, or paste the Bearer token or poll_token into chat messages or logs.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
-		cdpURL, token, expiryLine,
+		cdpURL, token, displayLabel, expiryLine,
+		meURL, token, meURL, token,
 		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token)
 }

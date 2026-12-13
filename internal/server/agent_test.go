@@ -187,11 +187,12 @@ func TestAgentRoutesPreserveRoomUIAndSignalingFallback(t *testing.T) {
 			for _, path := range []string{
 				"/rooms/stable/json", "/rooms/stable/json/", "/rooms/stable/json/version",
 				"/rooms/stable/devtools/browser/existing", "/rooms/stable/devtools/page/existing",
+				"/rooms/stable/agent/me",
 			} {
 				w := httptest.NewRecorder()
 				manager.router.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 				if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != "Bearer" || w.Header().Get("X-Room-Proxy-Path") != "" {
-					t.Errorf("CDP %s bypassed temporary Bearer authentication: HTTP %d", path, w.Code)
+					t.Errorf("CDP/Agent %s bypassed temporary Bearer authentication: HTTP %d", path, w.Code)
 				}
 			}
 		})
@@ -215,7 +216,7 @@ func TestPublicCDPDoesNotCallNativeProxyAuthentication(t *testing.T) {
 	manager := New(api.New(rooms, nil, agentManager), &config.Room{}, &config.Server{
 		Admin: config.Admin{PathPrefix: "/manage", ProxyAuth: auth.URL},
 	}, http.NotFoundHandler(), agentManager)
-	for _, path := range []string{"/rooms/stable/json/version", "/rooms/stable/devtools/browser/existing", "/rooms/stable/agent/requests/missing"} {
+	for _, path := range []string{"/rooms/stable/json/version", "/rooms/stable/devtools/browser/existing", "/rooms/stable/agent/requests/missing", "/rooms/stable/agent/me"} {
 		w := httptest.NewRecorder()
 		manager.router.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
 		if w.Code != 401 || strings.Contains(w.Body.String(), "<html>") {
@@ -234,5 +235,112 @@ func TestPublicCDPDoesNotCallNativeProxyAuthentication(t *testing.T) {
 	manager.router.ServeHTTP(w, httptest.NewRequest("GET", "/manage/api/agent/rooms/stable/keys", nil))
 	if w.Code != 401 || authCalls.Load() != 1 {
 		t.Fatal("management no longer uses native proxy auth")
+	}
+}
+
+func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
+	rooms := agentTestRooms{}
+	agentManager, err := agent.New(rooms, "https://neko.example.test/rooms/", "/manage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentManager.Shutdown()
+	manager := New(api.New(rooms, nil, agentManager), &config.Room{}, &config.Server{
+		CORS:  true,
+		Admin: config.Admin{PathPrefix: "/manage", Username: "native-admin", Password: "native-password"},
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}), agentManager)
+
+	call := func(method, path, body, auth string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		if auth == "admin" {
+			r.SetBasicAuth("native-admin", "native-password")
+		} else if auth != "" {
+			r.Header.Set("Authorization", auth)
+		}
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		manager.router.ServeHTTP(w, r)
+		return w
+	}
+
+	// CORS preflight allows PATCH on /rooms/stable/agent/me
+	preflight := call("OPTIONS", "/rooms/stable/agent/me", "", "", map[string]string{
+		"Origin":                        "https://client.example.test",
+		"Access-Control-Request-Method": "PATCH",
+	})
+	if preflight.Code != http.StatusOK && preflight.Code != http.StatusNoContent {
+		t.Fatalf("CORS preflight failed: %d", preflight.Code)
+	}
+	if !strings.Contains(preflight.Header().Get("Access-Control-Allow-Methods"), "PATCH") {
+		t.Fatalf("CORS did not allow PATCH: %q", preflight.Header().Get("Access-Control-Allow-Methods"))
+	}
+
+	// Create pending request, PATCH it, approve it, pick up key, GET & PATCH /agent/me with CORS Origin header
+	created := call("POST", "/rooms/stable/agent/requests", `{"label":"bot-a"}`, "", map[string]string{
+		"Origin": "https://client.example.test",
+	})
+	if created.Code != http.StatusCreated {
+		t.Fatalf("POST request failed: %d %s", created.Code, created.Body.String())
+	}
+	expose := created.Header().Get("Access-Control-Expose-Headers")
+	for _, hdr := range []string{
+		"X-Neko-Agent-Identity-Kind",
+		"X-Neko-Agent-Id",
+		"X-Neko-Agent-Room",
+		"X-Neko-Agent-Label",
+		"X-Neko-Agent-Edit-Url",
+		"X-Neko-Agent-Notice",
+	} {
+		if !strings.Contains(strings.ToLower(expose), strings.ToLower(hdr)) {
+			t.Fatalf("CORS Access-Control-Expose-Headers missing %q: %q", hdr, expose)
+		}
+	}
+	var pending struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(created.Body.Bytes(), &pending); err != nil {
+		t.Fatal(err)
+	}
+	patchedReq := call("PATCH", "/rooms/stable/agent/requests/"+pending.RequestID, `{"label":"bot-b"}`, "Bearer "+pending.PollToken, nil)
+	if patchedReq.Code != http.StatusOK || patchedReq.Header().Get("X-Neko-Agent-Label") != "bot-b" {
+		t.Fatalf("PATCH pending request failed: %d label=%q body=%s", patchedReq.Code, patchedReq.Header().Get("X-Neko-Agent-Label"), patchedReq.Body.String())
+	}
+	if w := call("POST", "/manage/api/agent/rooms/stable/requests/"+pending.RequestID+"/approve", `{}`, "admin", nil); w.Code != http.StatusOK {
+		t.Fatalf("approve failed: %d %s", w.Code, w.Body.String())
+	}
+	polled := call("GET", "/rooms/stable/agent/requests/"+pending.RequestID, "", "Bearer "+pending.PollToken, nil)
+	var pickup struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(polled.Body.Bytes(), &pickup); err != nil {
+		t.Fatal(err)
+	}
+
+	meGet := call("GET", "/rooms/stable/agent/me", "", "Bearer "+pickup.Token, nil)
+	if meGet.Code != http.StatusOK || meGet.Header().Get("X-Neko-Agent-Label") != "bot-b" || meGet.Header().Get("X-Neko-Agent-Edit-Url") != "https://neko.example.test/rooms/stable/agent/me" {
+		t.Fatalf("GET /agent/me failed: %d headers=%v body=%s", meGet.Code, meGet.Header(), meGet.Body.String())
+	}
+	mePatch := call("PATCH", "/rooms/stable/agent/me", `{"label":"bot-c: final"}`, "Bearer "+pickup.Token, nil)
+	if mePatch.Code != http.StatusOK || mePatch.Header().Get("X-Neko-Agent-Label") != "bot-c: final" {
+		t.Fatalf("PATCH /agent/me failed: %d headers=%v body=%s", mePatch.Code, mePatch.Header(), mePatch.Body.String())
+	}
+
+	// Withdraw another pending request via DELETE
+	created2 := call("POST", "/rooms/stable/agent/requests", `{"label":"temp-bot"}`, "", nil)
+	var pending2 struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(created2.Body.Bytes(), &pending2); err != nil {
+		t.Fatal(err)
+	}
+	deleted := call("DELETE", "/rooms/stable/agent/requests/"+pending2.RequestID, "", "Bearer "+pending2.PollToken, nil)
+	if deleted.Code != http.StatusOK || !strings.Contains(deleted.Body.String(), `"status":"cancelled"`) {
+		t.Fatalf("DELETE pending request failed: %d %s", deleted.Code, deleted.Body.String())
 	}
 }

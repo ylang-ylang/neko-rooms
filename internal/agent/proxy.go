@@ -39,13 +39,17 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleCreateRequest(w, r)
 		return
 	}
+	if rest == "agent/me" {
+		m.handleAgentMe(w, r)
+		return
+	}
 	if strings.HasPrefix(rest, "agent/requests/") {
 		requestID := strings.TrimPrefix(rest, "agent/requests/")
 		if requestID == "" || strings.Contains(requestID, "/") {
 			http.NotFound(w, r)
 			return
 		}
-		m.handlePollRequest(w, r, requestID)
+		m.handleRequestItem(w, r, requestID)
 		return
 	}
 
@@ -64,6 +68,10 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer m.registry.release(record, session)
 	r = r.WithContext(session.ctx)
+
+	meta := m.registry.metadataOf(record)
+	identity := m.activeKeyIdentity(r, meta)
+	setAgentIdentityHeaders(w.Header(), identity)
 
 	// Always resolve the stable name anew through the instance-label-scoped
 	// room manager, for BOTH discovery and WebSocket handshakes.
@@ -91,7 +99,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isDevToolsPath(upstreamPath) && websocket.IsWebSocketUpgrade(r) {
 		upstream.Scheme = "ws"
-		m.proxyWebSocket(w, r, record, session, upstream)
+		m.proxyWebSocket(w, r, record, session, upstream, identity)
 		return
 	}
 	if upstreamPath != "/json" && !strings.HasPrefix(upstreamPath, "/json/") {
@@ -197,7 +205,7 @@ func rewriteDebuggerURLs(value any, public *url.URL) error {
 	return nil
 }
 
-func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record *keyRecord, session *session, upstreamURL *url.URL) {
+func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record *keyRecord, session *session, upstreamURL *url.URL, identity AgentIdentity) {
 	dialer := m.dialer
 	dial := dialer.NetDialContext
 	dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -235,7 +243,9 @@ func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record 
 			http.Error(w, reason.Error(), status)
 		},
 	}
-	client, err := upgrader.Upgrade(&sessionResponseWriter{ResponseWriter: w, session: session}, r, nil)
+	wsHeaders := http.Header{}
+	setAgentIdentityHeaders(wsHeaders, identity)
+	client, err := upgrader.Upgrade(&sessionResponseWriter{ResponseWriter: w, session: session}, r, wsHeaders)
 	if err != nil {
 		return
 	}
