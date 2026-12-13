@@ -410,6 +410,12 @@ test('layout rules are scoped, drop unused image-column styles, and leave mux ac
   assert.doesNotMatch(style, /table-layout:\s*fixed/)
   assert.doesNotMatch(style.match(/\.room-name\s*\{([^}]*)\}/)[1], /overflow:\s*hidden/)
   assert.match(style, /\.room-profile-name\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap/s)
+  const codeRule = style.match(/\.room-user-code\s*\{([^}]*)\}/)[1]
+  assert.match(codeRule, /white-space:\s*normal/)
+  assert.match(codeRule, /overflow-wrap:\s*anywhere/)
+  assert.match(codeRule, /height:\s*auto/)
+  assert.match(codeRule, /max-width:\s*100%/)
+  assert.doesNotMatch(codeRule, /white-space:\s*nowrap/)
 })
 
 const settle = () => new Promise(resolve => setImmediate(resolve))
@@ -417,7 +423,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve))
 test('RoomsList polls global pending requests and active keys, attaches sub-rows under each room, supports inline approve/deny/PATCH/revoke, and pauses on 401', async () => {
   const pendingA = {
     request_id: 'req-a',
-    user_code: 'ABCD-2345',
+    user_code: 'amber-cedar-river-stone-tiger',
     room_name: rooms[0].name,
     label: 'claude: check inbox',
     requested_ttl_seconds: 28800,
@@ -427,7 +433,7 @@ test('RoomsList polls global pending requests and active keys, attaches sub-rows
   }
   const ghostProbe = {
     request_id: 'req-ghost',
-    user_code: 'XXXX-9999',
+    user_code: 'coral-maple-otter-pearl-zebra',
     room_name: 'nonexistent-probe-room',
     label: 'attacker probe',
     requested_ttl_seconds: 3600,
@@ -494,7 +500,7 @@ test('RoomsList polls global pending requests and active keys, attaches sub-rows
   const banner = rendered.find(node => node.data?.staticClass?.includes('pending-agent-banner'))
   assert.ok(banner, 'expected top pending alert banner')
   assert.match(text(banner), /claude: check inbox/)
-  assert.match(text(banner), /ABCD-2345/)
+  assert.match(text(banner), /amber-cedar-river-stone-tiger/)
   assert.doesNotMatch(text(banner), /attacker probe/)
 
   const dataTable = rendered.find(node => node.tag === 'v-data-table')
@@ -503,7 +509,7 @@ test('RoomsList polls global pending requests and active keys, attaches sub-rows
   const expanded = elements(dataTable.data.scopedSlots['expanded-item']({ headers: instance.headers, item: rooms[0] }))[0]
   const expandedText = text(expanded)
   assert.match(expandedText, /claude: check inbox/)
-  assert.match(expandedText, /ABCD-2345/)
+  assert.match(expandedText, /amber-cedar-river-stone-tiger/)
   assert.match(expandedText, /codex: browse docs/)
   assert.match(expandedText, /14 accesses/)
   assert.match(expandedText, /1 connection/)

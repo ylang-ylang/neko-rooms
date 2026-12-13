@@ -888,6 +888,9 @@ export default class RoomsList extends Vue {
 .pending-agent-banner {
   background-color: rgba(255, 193, 7, 0.1) !important;
 }
+.pending-agent-banner ::v-deep .v-alert__content {
+  min-width: 0;
+}
 .pending-banner-list {
   display: flex;
   flex-direction: column;
@@ -930,16 +933,21 @@ export default class RoomsList extends Vue {
 }
 .room-user-code {
   display: inline-block;
-  padding: 2px 8px;
+  max-width: 100%;
+  height: auto;
+  padding: 3px 8px;
   border-radius: 4px;
   border: 1px solid rgba(255, 193, 7, 0.55);
   background: rgba(255, 193, 7, 0.16);
   color: #ffd54f;
   font-family: monospace;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   font-weight: 700;
-  letter-spacing: 0.06em;
-  white-space: nowrap;
+  line-height: 1.35;
+  letter-spacing: 0.02em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .room-list ::v-deep td.room-agent-subrow {
   background: rgba(255, 255, 255, 0.025);
@@ -1015,6 +1023,7 @@ export default class RoomsList extends Vue {
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
+  min-width: 0;
 }
 .room-pending-actions {
   display: flex;

@@ -14,7 +14,51 @@ import (
 	"time"
 )
 
-var userCodeRegex = regexp.MustCompile(`^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$`)
+var userCodeRegex = regexp.MustCompile(`^[a-z]{3,8}(?:-[a-z]{3,8}){4}$`)
+var userCodeWordRegex = regexp.MustCompile(`^[a-z]{3,8}$`)
+
+func TestUserCodeWordlistAndGenerator(t *testing.T) {
+	if len(userCodeWords) < 512 {
+		t.Fatalf("expected at least 512 words in userCodeWords, got %d", len(userCodeWords))
+	}
+	wordSet := make(map[string]struct{}, len(userCodeWords))
+	for i, w := range userCodeWords {
+		if !userCodeWordRegex.MatchString(w) {
+			t.Fatalf("userCodeWords[%d] = %q does not match ^[a-z]{3,8}$", i, w)
+		}
+		if _, dup := wordSet[w]; dup {
+			t.Fatalf("duplicate word in userCodeWords: %q", w)
+		}
+		if i > 0 && userCodeWords[i-1] >= w {
+			t.Fatalf("userCodeWords not strictly sorted at index %d: %q >= %q", i, userCodeWords[i-1], w)
+		}
+		wordSet[w] = struct{}{}
+	}
+
+	seenCodes := make(map[string]struct{}, 64)
+	for i := 0; i < 64; i++ {
+		code, err := generateUserCode()
+		if err != nil {
+			t.Fatalf("generateUserCode failed on iteration %d: %v", i, err)
+		}
+		if !userCodeRegex.MatchString(code) {
+			t.Fatalf("unexpected user_code format: %q", code)
+		}
+		parts := strings.Split(code, "-")
+		if len(parts) != userCodeWordCount {
+			t.Fatalf("expected %d words in %q, got %d", userCodeWordCount, code, len(parts))
+		}
+		for _, p := range parts {
+			if _, ok := wordSet[p]; !ok {
+				t.Fatalf("generated word %q in %q is not in userCodeWords", p, code)
+			}
+		}
+		seenCodes[code] = struct{}{}
+	}
+	if len(seenCodes) < 60 {
+		t.Fatalf("expected high uniqueness across 64 generated codes, got only %d distinct codes", len(seenCodes))
+	}
+}
 
 type createdApproval struct {
 	RequestID           string    `json:"request_id"`

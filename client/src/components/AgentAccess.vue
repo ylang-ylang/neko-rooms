@@ -575,13 +575,14 @@ export default class AgentAccess extends Vue {
 .pending-request-info {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   min-width: 0;
   flex: 1 1 auto;
 }
 .pending-request-meta {
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 200px;
 }
 .pending-agent-name {
   font-size: 1rem;
@@ -604,17 +605,22 @@ export default class AgentAccess extends Vue {
 }
 .user-code-badge {
   display: inline-block;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+  height: auto;
   padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid rgba(255, 193, 7, 0.55);
   background: rgba(255, 193, 7, 0.14);
   color: #ffd54f;
   font-family: monospace;
-  font-size: 1.05rem;
+  font-size: 0.95rem;
   font-weight: 700;
-  letter-spacing: 0.08em;
-  white-space: nowrap;
+  line-height: 1.35;
+  letter-spacing: 0.03em;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .pending-request-actions {
   display: flex;

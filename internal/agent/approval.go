@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"regexp"
 	"sort"
 	"strings"
@@ -27,9 +28,6 @@ const (
 	maxRetainedTerminal = 128
 	maxRequestBodyBytes = 4096
 	maxLabelRunes       = 64
-
-	// 32-character unambiguous Crockford-style uppercase alphabet (5 bits/char => 40 bits for 8 chars).
-	userCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 )
 
 var (
@@ -213,19 +211,16 @@ func sanitizeLabel(raw string) string {
 }
 
 func generateUserCode() (string, error) {
-	var buf [8]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return "", err
+	max := big.NewInt(int64(len(userCodeWords)))
+	var words [userCodeWordCount]string
+	for i := range words {
+		n, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		words[i] = userCodeWords[n.Int64()]
 	}
-	var out [9]byte
-	for i := 0; i < 4; i++ {
-		out[i] = userCodeAlphabet[buf[i]&31]
-	}
-	out[4] = '-'
-	for i := 4; i < 8; i++ {
-		out[i+1] = userCodeAlphabet[buf[i]&31]
-	}
-	return string(out[:]), nil
+	return strings.Join(words[:], "-"), nil
 }
 
 func (s *approvalStore) create(roomName, rawLabel string, requestedTTL int, requestedSliding bool) (PendingRequestMetadata, string, int, error) {

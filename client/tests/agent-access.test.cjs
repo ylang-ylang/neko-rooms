@@ -56,7 +56,7 @@ const promptResponse = {
 }
 const pendingRequest = {
   request_id: 'req-1234',
-  user_code: 'K7M9-P2QX',
+  user_code: 'amber-cedar-river-stone-tiger',
   room_name: 'stable-room',
   label: 'claude-code',
   requested_ttl_seconds: 28800,
@@ -221,7 +221,7 @@ test('dialog defaults to 1h, loads short prompt verbatim, copies cleanly, and po
   assert.equal(instance.promptText, promptResponse.prompt)
   assert.equal(instance.requestUrl, promptResponse.request_url)
   assert.equal(instance.requests.length, 1)
-  assert.equal(instance.requests[0].user_code, 'K7M9-P2QX')
+  assert.equal(instance.requests[0].user_code, 'amber-cedar-river-stone-tiger')
   assert.deepEqual(plain(instance.getRequestDraft(instance.requests[0])), { ttl_seconds: 28800, sliding: true })
   assert.equal(intervals.length, 1)
   assert.equal(intervals[0].ms, 2500)
@@ -513,6 +513,13 @@ test('Vue templates compile; Agent dialog uses Device Approval exclusively and l
       assert.doesNotMatch(template, /\{\{\s*key\.(key|prompt|cdp_url)\s*\}\}/)
       assert.match(template, /Approved keys persist across Manager restarts until expired or revoked/)
       assert.match(template, /Automatic copy failed/)
+      const style = compiler.parseComponent(source).styles[0].content
+      const badgeRule = style.match(/\.user-code-badge\s*\{([^}]*)\}/)[1]
+      assert.match(badgeRule, /white-space:\s*normal/)
+      assert.match(badgeRule, /overflow-wrap:\s*anywhere/)
+      assert.match(badgeRule, /height:\s*auto/)
+      assert.match(badgeRule, /max-width:\s*100%/)
+      assert.doesNotMatch(badgeRule, /white-space:\s*nowrap/)
     }
   }
 })

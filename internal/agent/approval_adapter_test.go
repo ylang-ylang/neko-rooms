@@ -400,6 +400,9 @@ func TestInboundAdapterEndpointsAndIdempotency(t *testing.T) {
 	if err := json.Unmarshal(createRaw, &created); err != nil {
 		t.Fatal(err)
 	}
+	if !userCodeRegex.MatchString(created.UserCode) {
+		t.Fatalf("unexpected user_code format: %q", created.UserCode)
+	}
 
 	createdEvt := hub.waitEvent(t, "request.created", 2*time.Second)
 	if createdEvt.Headers.Get("x-approval-service") != "neko" {
@@ -435,7 +438,7 @@ func TestInboundAdapterEndpointsAndIdempotency(t *testing.T) {
 	if err := json.Unmarshal(listReqRaw, &listedReqs); err != nil || !listedReqs.OK || len(listedReqs.Requests) != 1 {
 		t.Fatalf("unexpected GET /requests payload: %s", listReqRaw)
 	}
-	if listedReqs.Requests[0].Status != "pending" || listedReqs.Requests[0].RequesterLabel != "Bough-YlangsBot" {
+	if listedReqs.Requests[0].Status != "pending" || listedReqs.Requests[0].RequesterLabel != "Bough-YlangsBot" || listedReqs.Requests[0].UserCode != created.UserCode {
 		t.Fatalf("unexpected pending request item: %+v", listedReqs.Requests[0])
 	}
 
