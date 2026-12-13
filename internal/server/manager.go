@@ -33,9 +33,17 @@ type ServerManagerCtx struct {
 	aggregate *aggregate.Gateway
 }
 
+type approvalAdapterMounter interface {
+	MountApprovalAdapter(r chi.Router)
+}
+
 func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Server, proxyHandler http.Handler, agentHandler http.Handler, aggregation ...*aggregate.Gateway) *ServerManagerCtx {
 	logger := log.With().Str("module", "server").Logger()
 	auth := newAdminAuth(config)
+	var approvalAdapter approvalAdapterMounter
+	if mounter, ok := agentHandler.(approvalAdapterMounter); ok {
+		approvalAdapter = mounter
+	}
 	// Room/CDP dispatch must not receive owner cookies or cached form-mode
 	// Basic credentials, even when the legacy manager prefix is root.
 	proxyHandler = auth.withoutOwnerCredentials(proxyHandler)
@@ -63,7 +71,7 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		router.Use(func(next http.Handler) http.Handler {
 			viewer := viewerGateway.Middleware(next)
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if auth.isAuthPath(r.URL.Path) || auth.isAPIPath(r.URL.Path) || (auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root()))) {
+				if auth.isAuthPath(r.URL.Path) || auth.isAPIPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/approval-adapter/") || (auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root()))) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -195,6 +203,15 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 	if config.Metrics {
 		router.Mount("/metrics", promhttp.HandlerFor(prometheus.DefaultGatherer, promhttp.HandlerOpts{}))
 		logger.Info().Msgf("with metrics endpoint")
+	}
+
+	// Mount Approval Adapter Protocol v1 endpoints outside Owner auth (HMAC-signed
+	// or fail-closed 404 when unconfigured), stripped of owner credentials.
+	if approvalAdapter != nil {
+		router.Route("/approval-adapter/v1", func(r chi.Router) {
+			r.Use(auth.withoutOwnerCredentials)
+			approvalAdapter.MountApprovalAdapter(r)
+		})
 	}
 
 	// Reserve only CDP and Device Approval endpoints: existing room UI/signaling

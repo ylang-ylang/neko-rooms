@@ -160,6 +160,7 @@ http {
             proxy_pass $manager$request_uri;
         }
         location /rooms/  { proxy_pass $manager$request_uri; }
+        location /approval-adapter/ { proxy_pass $manager$request_uri; }
         location / { return 404; }
     }
 }

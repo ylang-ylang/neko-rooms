@@ -2,11 +2,20 @@ package config
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 )
+
+type ApprovalHub struct {
+	URL       string
+	ServiceID string
+	Secret    string
+}
 
 type Admin struct {
 	Static     string
@@ -49,10 +58,15 @@ type Server struct {
 	Metrics bool
 
 	AgentPublicURL string
+	ApprovalHub    ApprovalHub
 	Admin          Admin
+
+	approvalHubURLFlag       *pflag.Flag
+	approvalHubServiceIDFlag *pflag.Flag
+	approvalHubSecretFlag    *pflag.Flag
 }
 
-func (Server) Init(cmd *cobra.Command) error {
+func (s *Server) Init(cmd *cobra.Command) error {
 	cmd.PersistentFlags().String("bind", "127.0.0.1:8080", "address/port/socket to serve neko_rooms")
 	if err := viper.BindPFlag("bind", cmd.PersistentFlags().Lookup("bind")); err != nil {
 		return err
@@ -93,6 +107,35 @@ func (Server) Init(cmd *cobra.Command) error {
 		return err
 	}
 
+	// Approval Hub Adapter
+
+	cmd.PersistentFlags().String("approval.hub.url", "", "Approval Hub base URL for outbound approval events, e.g. http://127.0.0.1:28780")
+	s.approvalHubURLFlag = cmd.PersistentFlags().Lookup("approval.hub.url")
+	if err := viper.BindPFlag("approval.hub.url", s.approvalHubURLFlag); err != nil {
+		return err
+	}
+	if err := viper.BindEnv("approval.hub.url", "APPROVAL_HUB_URL", "NEKO_ROOMS_APPROVAL_HUB_URL"); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("approval.hub.service_id", "neko", "service identifier sent to Approval Hub in x-approval-service")
+	s.approvalHubServiceIDFlag = cmd.PersistentFlags().Lookup("approval.hub.service_id")
+	if err := viper.BindPFlag("approval.hub.service_id", s.approvalHubServiceIDFlag); err != nil {
+		return err
+	}
+	if err := viper.BindEnv("approval.hub.service_id", "APPROVAL_HUB_SERVICE_ID", "NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID"); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("approval.hub.secret", "", "shared HMAC-SHA256 secret for Approval Adapter Protocol v1 (whsec_<base64> or raw UTF-8)")
+	s.approvalHubSecretFlag = cmd.PersistentFlags().Lookup("approval.hub.secret")
+	if err := viper.BindPFlag("approval.hub.secret", s.approvalHubSecretFlag); err != nil {
+		return err
+	}
+	if err := viper.BindEnv("approval.hub.secret", "APPROVAL_HUB_SECRET", "NEKO_ROOMS_APPROVAL_HUB_SECRET"); err != nil {
+		return err
+	}
+
 	// Admin
 
 	cmd.PersistentFlags().String("admin.static", "", "path to neko_rooms admin client files to serve")
@@ -128,6 +171,22 @@ func (Server) Init(cmd *cobra.Command) error {
 	return nil
 }
 
+func resolveApprovalHubSetting(flag *pflag.Flag, viperKey, stdEnv, prefixedEnv, fallback string) string {
+	if flag != nil && flag.Changed {
+		return flag.Value.String()
+	}
+	if v, ok := os.LookupEnv(stdEnv); ok && v != "" {
+		return v
+	}
+	if v, ok := os.LookupEnv(prefixedEnv); ok && v != "" {
+		return v
+	}
+	if v := viper.GetString(viperKey); v != "" {
+		return v
+	}
+	return fallback
+}
+
 func (s *Server) Set() {
 	s.Cert = viper.GetString("cert")
 	s.Key = viper.GetString("key")
@@ -137,6 +196,19 @@ func (s *Server) Set() {
 	s.PProf = viper.GetBool("pprof")
 	s.Metrics = viper.GetBool("metrics")
 	s.AgentPublicURL = viper.GetString("agent.public_url")
+
+	s.ApprovalHub.URL = strings.TrimSpace(resolveApprovalHubSetting(
+		s.approvalHubURLFlag, "approval.hub.url", "APPROVAL_HUB_URL", "NEKO_ROOMS_APPROVAL_HUB_URL", "",
+	))
+	s.ApprovalHub.ServiceID = strings.TrimSpace(resolveApprovalHubSetting(
+		s.approvalHubServiceIDFlag, "approval.hub.service_id", "APPROVAL_HUB_SERVICE_ID", "NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID", "neko",
+	))
+	if s.ApprovalHub.ServiceID == "" {
+		s.ApprovalHub.ServiceID = "neko"
+	}
+	s.ApprovalHub.Secret = resolveApprovalHubSetting(
+		s.approvalHubSecretFlag, "approval.hub.secret", "APPROVAL_HUB_SECRET", "NEKO_ROOMS_APPROVAL_HUB_SECRET", "",
+	)
 
 	s.Admin.Static = viper.GetString("admin.static")
 	s.Admin.PathPrefix = path.Join("/", path.Clean(viper.GetString("admin.path_prefix")))

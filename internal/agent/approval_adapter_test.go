@@ -1,0 +1,911 @@
+package agent
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/m1k1o/neko-rooms/internal/types"
+)
+
+type capturedHubEvent struct {
+	Headers http.Header
+	RawBody []byte
+	Event   approvalEventEnvelope
+}
+
+type fakeApprovalHub struct {
+	server    *httptest.Server
+	secretKey []byte
+	serviceID string
+	mu        sync.Mutex
+	events    []capturedHubEvent
+	notify    chan capturedHubEvent
+	delay     time.Duration
+}
+
+func newFakeApprovalHub(t *testing.T, secret, serviceID string) *fakeApprovalHub {
+	t.Helper()
+	key, err := decodeWebhookSecret(secret)
+	if err != nil {
+		t.Fatalf("decode test secret: %v", err)
+	}
+	hub := &fakeApprovalHub{
+		secretKey: key,
+		serviceID: serviceID,
+		notify:    make(chan capturedHubEvent, 64),
+	}
+	hub.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hub.mu.Lock()
+		delay := hub.delay
+		hub.mu.Unlock()
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/events" {
+			http.Error(w, "unexpected path", http.StatusNotFound)
+			return
+		}
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "read failed", http.StatusBadRequest)
+			return
+		}
+		if err := verifyWebhookRequest(
+			hub.secretKey,
+			time.Now().UTC(),
+			r.Header.Get("webhook-id"),
+			r.Header.Get("webhook-timestamp"),
+			r.Header.Get("webhook-signature"),
+			raw,
+		); err != nil {
+			http.Error(w, "invalid signature: "+err.Error(), http.StatusUnauthorized)
+			return
+		}
+		var evt approvalEventEnvelope
+		if err := json.Unmarshal(raw, &evt); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		rec := capturedHubEvent{
+			Headers: r.Header.Clone(),
+			RawBody: raw,
+			Event:   evt,
+		}
+		hub.mu.Lock()
+		hub.events = append(hub.events, rec)
+		hub.mu.Unlock()
+		select {
+		case hub.notify <- rec:
+		default:
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"ok":true,"hub_request_id":"hub_req_test"}`))
+	}))
+	t.Cleanup(hub.server.Close)
+	return hub
+}
+
+func (h *fakeApprovalHub) waitEvent(t *testing.T, wantType string, timeout time.Duration) capturedHubEvent {
+	t.Helper()
+	deadline := time.After(timeout)
+	for {
+		select {
+		case evt := <-h.notify:
+			if evt.Event.EventType == wantType {
+				return evt
+			}
+		case <-deadline:
+			h.mu.Lock()
+			got := make([]string, 0, len(h.events))
+			for _, e := range h.events {
+				got = append(got, e.Event.EventType)
+			}
+			h.mu.Unlock()
+			t.Fatalf("timed out waiting for hub event %q (received: %v)", wantType, got)
+		}
+	}
+}
+
+func (h *fakeApprovalHub) assertNoEvent(t *testing.T, wait time.Duration) {
+	t.Helper()
+	select {
+	case evt := <-h.notify:
+		t.Fatalf("expected no hub event, but received %q: %s", evt.Event.EventType, string(evt.RawBody))
+	case <-time.After(wait):
+	}
+}
+
+type adapterHarness struct {
+	manager   *Manager
+	rooms     *fakeRooms
+	server    *httptest.Server
+	client    *http.Client
+	hub       *fakeApprovalHub
+	secretKey []byte
+}
+
+func newAdapterHarness(t *testing.T, publicURL, hubURL, serviceID, secret string) *adapterHarness {
+	t.Helper()
+	rooms := &fakeRooms{entries: map[string]types.RoomEntry{
+		"stable": {Name: "stable", ID: "aaaaaaaaaaaa", Running: true},
+		"other":  {Name: "other", ID: "cccccccccccc", Running: true},
+	}}
+	mgr, err := NewWithOptions(rooms, Options{
+		PublicURL:            publicURL,
+		AdminPathPrefix:      "/manage",
+		ApprovalHubURL:       hubURL,
+		ApprovalHubServiceID: serviceID,
+		ApprovalHubSecret:    secret,
+	})
+	if err != nil {
+		t.Fatalf("NewWithOptions failed: %v", err)
+	}
+	router := chi.NewRouter()
+	router.Route("/manage/api", mgr.Mount)
+	router.Route("/approval-adapter/v1", mgr.MountApprovalAdapter)
+	router.Handle("/rooms/{roomName}/*", mgr)
+	router.Handle("/rooms/{roomName}", mgr)
+	srv := httptest.NewServer(router)
+	t.Cleanup(func() {
+		mgr.Shutdown()
+		srv.Close()
+	})
+	var key []byte
+	if secret != "" {
+		key, _ = decodeWebhookSecret(secret)
+	}
+	return &adapterHarness{
+		manager:   mgr,
+		rooms:     rooms,
+		server:    srv,
+		client:    &http.Client{Timeout: 5 * time.Second},
+		secretKey: key,
+	}
+}
+
+func (h *adapterHarness) signedRequest(t *testing.T, method, path, body string, ts time.Time, extraSigPrefix string) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(method, h.server.URL+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	webhookID := randomPrefixedID("msg_")
+	tsStr := strconv.FormatInt(ts.Unix(), 10)
+	sig := signWebhookPayload(h.secretKey, webhookID, tsStr, []byte(body))
+	if extraSigPrefix != "" {
+		sig = extraSigPrefix + " " + sig
+	}
+	req.Header.Set("webhook-id", webhookID)
+	req.Header.Set("webhook-timestamp", tsStr)
+	req.Header.Set("webhook-signature", sig)
+	resp, err := h.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func readBody(t *testing.T, resp *http.Response) []byte {
+	t.Helper()
+	defer resp.Body.Close()
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestSplitRequesterAndPurpose(t *testing.T) {
+	cases := []struct {
+		label         string
+		wantRequester string
+		wantPurpose   string
+	}{
+		{"Bough-YlangsBot: 排查腾讯云", "Bough-YlangsBot", "排查腾讯云"},
+		{"Bough-YlangsBot：排查腾讯云", "Bough-YlangsBot", "排查腾讯云"},
+		{"Agent: task: detail", "Agent", "task: detail"},
+		{"Codex Agent", "Codex Agent", "Browser room CDP access"},
+		{"", "Agent", "Browser room CDP access"},
+		{"   ", "Agent", "Browser room CDP access"},
+		{": only purpose", "Agent", "only purpose"},
+		{"OnlyAgent:", "OnlyAgent", "Browser room CDP access"},
+	}
+	for _, tc := range cases {
+		req, purp := splitRequesterAndPurpose(tc.label)
+		if req != tc.wantRequester || purp != tc.wantPurpose {
+			t.Errorf("splitRequesterAndPurpose(%q) = (%q, %q), want (%q, %q)", tc.label, req, purp, tc.wantRequester, tc.wantPurpose)
+		}
+	}
+}
+
+func TestApprovalAdapterStartupValidationAndUnconfiguredFailClosed(t *testing.T) {
+	rooms := &fakeRooms{entries: map[string]types.RoomEntry{
+		"stable": {Name: "stable", ID: "aaaaaaaaaaaa", Running: true},
+	}}
+
+	// Invalid whsec_ base64 fails fast.
+	if _, err := NewWithOptions(rooms, Options{
+		ApprovalHubURL:    "https://hub.example.test",
+		ApprovalHubSecret: "whsec_!!!invalid-base64!!!",
+	}); err == nil {
+		t.Fatal("expected error for invalid whsec_ base64")
+	}
+
+	// Empty whsec_ payload fails fast.
+	if _, err := NewWithOptions(rooms, Options{
+		ApprovalHubURL:    "https://hub.example.test",
+		ApprovalHubSecret: "whsec_",
+	}); err == nil {
+		t.Fatal("expected error for empty whsec_ payload")
+	}
+
+	// Invalid hub URL fails fast.
+	if _, err := NewWithOptions(rooms, Options{
+		ApprovalHubURL:    "ftp://hub.example.test",
+		ApprovalHubSecret: "raw-secret",
+	}); err == nil {
+		t.Fatal("expected error for non-http(s) hub URL")
+	}
+
+	// Unconfigured (missing secret or missing URL) fails closed with 404 JSON.
+	for _, tc := range []struct {
+		name   string
+		url    string
+		secret string
+	}{
+		{"both empty", "", ""},
+		{"secret empty", "https://hub.example.test", ""},
+		{"url empty", "", "whsec_" + base64.StdEncoding.EncodeToString([]byte("secret-bytes-1234"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAdapterHarness(t, "https://neko.example.test/rooms/", tc.url, "neko", tc.secret)
+			if h.manager.ApprovalAdapterEnabled() {
+				t.Fatal("expected adapter disabled when unconfigured")
+			}
+			resp, err := h.client.Get(h.server.URL + "/approval-adapter/v1/requests?status=pending")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := readBody(t, resp)
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("expected 404 when unconfigured, got %d: %s", resp.StatusCode, raw)
+			}
+			if !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
+				t.Fatalf("expected JSON 404, got Content-Type=%q", resp.Header.Get("Content-Type"))
+			}
+			var body adapterErrorResponse
+			if err := json.Unmarshal(raw, &body); err != nil || body.OK || body.Error != "NOT_FOUND" {
+				t.Fatalf("unexpected 404 payload: %s", raw)
+			}
+		})
+	}
+}
+
+func TestStandardWebhooksSignatureVerification(t *testing.T) {
+	whsec := "whsec_" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	for _, tc := range []struct {
+		name   string
+		secret string
+	}{
+		{"whsec_base64", whsec},
+		{"raw_utf8", "plain-utf8-shared-secret-value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := newFakeApprovalHub(t, tc.secret, "neko")
+			h := newAdapterHarness(t, "https://neko.example.test/rooms/", hub.server.URL, "neko", tc.secret)
+
+			// Valid GET with empty body and multiple space-separated signatures.
+			resp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "v1,bm90LWEtdmFsaWQtc2ln v2,ignored")
+			raw := readBody(t, resp)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 with valid multi-sig GET, got %d: %s", resp.StatusCode, raw)
+			}
+
+			// Boundary ±300s accepted.
+			resp = h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC().Add(-299*time.Second), "")
+			readBody(t, resp)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("expected 200 within 300s window, got %d", resp.StatusCode)
+			}
+
+			// Stale timestamp (-301s) and future (+301s) rejected with 401.
+			for _, offset := range []time.Duration{-305 * time.Second, 305 * time.Second} {
+				resp = h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC().Add(offset), "")
+				raw = readBody(t, resp)
+				if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), `"UNAUTHORIZED"`) {
+					t.Fatalf("expected 401 UNAUTHORIZED for offset %v, got %d: %s", offset, resp.StatusCode, raw)
+				}
+			}
+
+			// Missing headers -> 401.
+			resp, err := h.client.Get(h.server.URL + "/approval-adapter/v1/requests?status=pending")
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = readBody(t, resp)
+			if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), `"UNAUTHORIZED"`) {
+				t.Fatalf("expected 401 for missing headers, got %d: %s", resp.StatusCode, raw)
+			}
+
+			// Tampered invalid JSON body MUST fail with 401 BEFORE JSON parsing (never 400).
+			req, _ := http.NewRequest(http.MethodPost, h.server.URL+"/approval-adapter/v1/requests/req1/approve", strings.NewReader("{invalid-json-tampered"))
+			webhookID := "msg_tamper"
+			tsStr := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+			// Sign different body than sent.
+			req.Header.Set("webhook-id", webhookID)
+			req.Header.Set("webhook-timestamp", tsStr)
+			req.Header.Set("webhook-signature", signWebhookPayload(h.secretKey, webhookID, tsStr, []byte(`{}`)))
+			resp, err = h.client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw = readBody(t, resp)
+			if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), `"UNAUTHORIZED"`) {
+				t.Fatalf("expected 401 BEFORE JSON parse on tampered body, got %d: %s", resp.StatusCode, raw)
+			}
+
+			// Oversized body (> 16384 bytes) -> 413.
+			bigBody := strings.Repeat("a", approvalAdapterMaxBodyBytes+100)
+			resp = h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/req1/approve", bigBody, time.Now().UTC(), "")
+			raw = readBody(t, resp)
+			if resp.StatusCode != http.StatusRequestEntityTooLarge {
+				t.Fatalf("expected 413 for oversized body, got %d: %s", resp.StatusCode, raw)
+			}
+		})
+	}
+}
+
+func TestInboundAdapterEndpointsAndIdempotency(t *testing.T) {
+	secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("adapter-endpoints-test-key-32byt"))
+	hub := newFakeApprovalHub(t, secret, "neko")
+	h := newAdapterHarness(t, "https://neko.example.test/rooms/", hub.server.URL, "neko", secret)
+
+	// 1. Agent creates a pending request -> Hub receives request.created without poll_token.
+	createResp, err := h.client.Post(
+		h.server.URL+"/rooms/stable/agent/requests",
+		"application/json",
+		strings.NewReader(`{"label":"Bough-YlangsBot: 排查腾讯云","ttl_seconds":1800,"sliding":false}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createRaw := readBody(t, createResp)
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create request failed: %d %s", createResp.StatusCode, createRaw)
+	}
+	var created struct {
+		RequestID string `json:"request_id"`
+		UserCode  string `json:"user_code"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(createRaw, &created); err != nil {
+		t.Fatal(err)
+	}
+
+	createdEvt := hub.waitEvent(t, "request.created", 2*time.Second)
+	if createdEvt.Headers.Get("x-approval-service") != "neko" {
+		t.Fatalf("unexpected x-approval-service: %q", createdEvt.Headers.Get("x-approval-service"))
+	}
+	if strings.Contains(string(createdEvt.RawBody), created.PollToken) {
+		t.Fatal("CRITICAL: poll_token leaked in request.created event")
+	}
+	if createdEvt.Event.Request == nil ||
+		createdEvt.Event.Request.RequestID != created.RequestID ||
+		createdEvt.Event.Request.RequesterLabel != "Bough-YlangsBot" ||
+		createdEvt.Event.Request.Purpose != "排查腾讯云" ||
+		createdEvt.Event.Request.ResourceLabel != "neko/stable" ||
+		createdEvt.Event.Request.UserCode != created.UserCode ||
+		len(createdEvt.Event.Request.Scopes) != 1 || createdEvt.Event.Request.Scopes[0] != "cdp" ||
+		createdEvt.Event.Request.ServiceWebURL != "https://neko.example.test/manage/?agent=stable" {
+		t.Fatalf("unexpected request.created payload: %s", createdEvt.RawBody)
+	}
+
+	// 2. GET /approval-adapter/v1/requests?status=pending lists the pending request without poll_token.
+	listReqResp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "")
+	listReqRaw := readBody(t, listReqResp)
+	if listReqResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /requests failed: %d %s", listReqResp.StatusCode, listReqRaw)
+	}
+	if strings.Contains(string(listReqRaw), created.PollToken) {
+		t.Fatal("CRITICAL: poll_token leaked in GET /requests")
+	}
+	var listedReqs struct {
+		OK       bool                         `json:"ok"`
+		Requests []adapterRequestEventPayload `json:"requests"`
+	}
+	if err := json.Unmarshal(listReqRaw, &listedReqs); err != nil || !listedReqs.OK || len(listedReqs.Requests) != 1 {
+		t.Fatalf("unexpected GET /requests payload: %s", listReqRaw)
+	}
+	if listedReqs.Requests[0].Status != "pending" || listedReqs.Requests[0].RequesterLabel != "Bough-YlangsBot" {
+		t.Fatalf("unexpected pending request item: %+v", listedReqs.Requests[0])
+	}
+
+	// 3. Invalid policy_override.ttl_seconds (null, 0, > max) -> 400 INVALID_POLICY.
+	for _, badBody := range []string{
+		`{"idempotency_key":"op:bad1","policy_override":{"ttl_seconds":null}}`,
+		`{"idempotency_key":"op:bad2","policy_override":{"ttl_seconds":0}}`,
+		`{"idempotency_key":"op:bad3","policy_override":{"ttl_seconds":604801}}`,
+	} {
+		resp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created.RequestID+"/approve", badBody, time.Now().UTC(), "")
+		raw := readBody(t, resp)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `"INVALID_POLICY"`) {
+			t.Fatalf("expected 400 INVALID_POLICY for %s, got %d: %s", badBody, resp.StatusCode, raw)
+		}
+	}
+
+	// 4. Approve via Hub callback with policy_override -> 200 OK, NO echo event, NO secret token.
+	approveBody := `{"actor":{"id":"u_1","label":"@owner","source":"hub_action"},"idempotency_key":"op:approve-1","policy_override":{"ttl_seconds":7200,"sliding":true}}`
+	approveResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created.RequestID+"/approve", approveBody, time.Now().UTC(), "")
+	approveRaw := readBody(t, approveResp)
+	if approveResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve failed: %d %s", approveResp.StatusCode, approveRaw)
+	}
+	var approved struct {
+		OK        bool                `json:"ok"`
+		Status    string              `json:"status"`
+		RequestID string              `json:"request_id"`
+		Grant     adapterGrantPayload `json:"grant"`
+	}
+	if err := json.Unmarshal(approveRaw, &approved); err != nil {
+		t.Fatal(err)
+	}
+	if !approved.OK || approved.Status != "approved" || approved.RequestID != created.RequestID ||
+		approved.Grant.GrantID == "" || approved.Grant.RequestID != created.RequestID ||
+		approved.Grant.ResourceLabel != "neko/stable" || approved.Grant.RequesterLabel != "Bough-YlangsBot" ||
+		approved.Grant.Purpose != "排查腾讯云" || approved.Grant.TTLSeconds != 7200 ||
+		approved.Grant.Sliding == nil || !*approved.Grant.Sliding ||
+		approved.Grant.Revocable == nil || !*approved.Grant.Revocable {
+		t.Fatalf("unexpected approve response: %s", approveRaw)
+	}
+	// Hub-initiated approve must NOT echo request.resolved back to Hub.
+	hub.assertNoEvent(t, 120*time.Millisecond)
+
+	// 5. Retry approve with SAME idempotency_key -> returns EXACT cached 200 response!
+	replayResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created.RequestID+"/approve", approveBody, time.Now().UTC(), "")
+	replayRaw := readBody(t, replayResp)
+	if replayResp.StatusCode != http.StatusOK || !bytes.Equal(replayRaw, approveRaw) {
+		t.Fatalf("idempotency replay mismatch: status=%d got=%s want=%s", replayResp.StatusCode, replayRaw, approveRaw)
+	}
+
+	// 6. Approve again with DIFFERENT idempotency_key -> 409 ALREADY_RESOLVED.
+	conflictResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created.RequestID+"/approve",
+		`{"idempotency_key":"op:approve-2"}`, time.Now().UTC(), "")
+	conflictRaw := readBody(t, conflictResp)
+	if conflictResp.StatusCode != http.StatusConflict || !strings.Contains(string(conflictRaw), `"ALREADY_RESOLVED"`) {
+		t.Fatalf("expected 409 ALREADY_RESOLVED, got %d: %s", conflictResp.StatusCode, conflictRaw)
+	}
+
+	// 7. Agent polls and picks up the bearer token; verify it was NOT leaked in approve response.
+	pollReq, _ := http.NewRequest(http.MethodGet, h.server.URL+"/rooms/stable/agent/requests/"+created.RequestID, nil)
+	pollReq.Header.Set("Authorization", "Bearer "+created.PollToken)
+	pollResp, err := h.client.Do(pollReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollRaw := readBody(t, pollResp)
+	if pollResp.StatusCode != http.StatusOK {
+		t.Fatalf("agent poll failed: %d %s", pollResp.StatusCode, pollRaw)
+	}
+	var pickup struct {
+		Status     string `json:"status"`
+		KeyID      string `json:"key_id"`
+		CDPURL     string `json:"cdp_url"`
+		Token      string `json:"token"`
+		TTLSeconds int    `json:"ttl_seconds"`
+		Sliding    bool   `json:"sliding"`
+	}
+	if err := json.Unmarshal(pollRaw, &pickup); err != nil {
+		t.Fatal(err)
+	}
+	if pickup.Status != "approved" || pickup.KeyID != approved.Grant.GrantID || pickup.Token == "" ||
+		pickup.CDPURL != "https://neko.example.test/rooms/stable/" || pickup.TTLSeconds != 7200 || !pickup.Sliding {
+		t.Fatalf("unexpected pickup response: %+v", pickup)
+	}
+	if strings.Contains(string(approveRaw), pickup.Token) {
+		t.Fatal("CRITICAL: bearer token leaked in adapter approve response")
+	}
+
+	// 8. GET /approval-adapter/v1/grants?status=active lists the active grant with usage fields and NO token.
+	listGrantsResp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/grants?status=active", "", time.Now().UTC(), "")
+	listGrantsRaw := readBody(t, listGrantsResp)
+	if listGrantsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /grants failed: %d %s", listGrantsResp.StatusCode, listGrantsRaw)
+	}
+	if strings.Contains(string(listGrantsRaw), pickup.Token) {
+		t.Fatal("CRITICAL: bearer token leaked in GET /grants")
+	}
+	var listedGrants struct {
+		OK     bool                  `json:"ok"`
+		Grants []adapterGrantPayload `json:"grants"`
+	}
+	if err := json.Unmarshal(listGrantsRaw, &listedGrants); err != nil || !listedGrants.OK || len(listedGrants.Grants) != 1 {
+		t.Fatalf("unexpected GET /grants payload: %s", listGrantsRaw)
+	}
+	if listedGrants.Grants[0].GrantID != approved.Grant.GrantID ||
+		listedGrants.Grants[0].RequestID != created.RequestID ||
+		listedGrants.Grants[0].AccessCount == nil || listedGrants.Grants[0].ActiveConnections == nil {
+		t.Fatalf("unexpected grant item: %+v", listedGrants.Grants[0])
+	}
+
+	// 9. PATCH /approval-adapter/v1/grants/{grant_id}: invalid bodies -> 400 INVALID_POLICY.
+	for _, badPatch := range []string{
+		`{"idempotency_key":"op:p0"}`,
+		`{"idempotency_key":"op:p1","ttl_seconds":null}`,
+		`{"idempotency_key":"op:p2","ttl_seconds":0}`,
+		`{"idempotency_key":"op:p3","ttl_seconds":604801}`,
+	} {
+		resp := h.signedRequest(t, http.MethodPatch, "/approval-adapter/v1/grants/"+approved.Grant.GrantID, badPatch, time.Now().UTC(), "")
+		raw := readBody(t, resp)
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), `"INVALID_POLICY"`) {
+			t.Fatalf("expected 400 INVALID_POLICY for PATCH %s, got %d: %s", badPatch, resp.StatusCode, raw)
+		}
+	}
+
+	// 10. PATCH /approval-adapter/v1/grants/{grant_id} succeeds, replays identically, and does NOT echo grant.updated.
+	patchBody := `{"actor":{"id":"u_1","label":"@owner","source":"hub_action"},"idempotency_key":"op:patch-1","ttl_seconds":86400,"sliding":false}`
+	patchResp := h.signedRequest(t, http.MethodPatch, "/approval-adapter/v1/grants/"+approved.Grant.GrantID, patchBody, time.Now().UTC(), "")
+	patchRaw := readBody(t, patchResp)
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH grant failed: %d %s", patchResp.StatusCode, patchRaw)
+	}
+	var patched struct {
+		OK    bool                `json:"ok"`
+		Grant adapterGrantPayload `json:"grant"`
+	}
+	if err := json.Unmarshal(patchRaw, &patched); err != nil || !patched.OK ||
+		patched.Grant.TTLSeconds != 86400 || patched.Grant.Sliding == nil || *patched.Grant.Sliding {
+		t.Fatalf("unexpected PATCH grant response: %s", patchRaw)
+	}
+	hub.assertNoEvent(t, 120*time.Millisecond)
+
+	patchReplay := h.signedRequest(t, http.MethodPatch, "/approval-adapter/v1/grants/"+approved.Grant.GrantID, patchBody, time.Now().UTC(), "")
+	patchReplayRaw := readBody(t, patchReplay)
+	if patchReplay.StatusCode != http.StatusOK || !bytes.Equal(patchReplayRaw, patchRaw) {
+		t.Fatalf("PATCH idempotency replay mismatch: status=%d got=%s want=%s", patchReplay.StatusCode, patchReplayRaw, patchRaw)
+	}
+
+	// 11. POST /approval-adapter/v1/grants/{grant_id}/revoke succeeds, replays identically, does NOT echo grant.revoked.
+	revokeBody := `{"actor":{"id":"u_1","label":"@owner","source":"hub_action"},"idempotency_key":"op:revoke-1","reason":"done"}`
+	revokeResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/grants/"+approved.Grant.GrantID+"/revoke", revokeBody, time.Now().UTC(), "")
+	revokeRaw := readBody(t, revokeResp)
+	if revokeResp.StatusCode != http.StatusOK || !strings.Contains(string(revokeRaw), `"status":"revoked"`) {
+		t.Fatalf("revoke grant failed: %d %s", revokeResp.StatusCode, revokeRaw)
+	}
+	hub.assertNoEvent(t, 120*time.Millisecond)
+
+	// Replay revoke -> cached 200.
+	revokeReplay := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/grants/"+approved.Grant.GrantID+"/revoke", revokeBody, time.Now().UTC(), "")
+	revokeReplayRaw := readBody(t, revokeReplay)
+	if revokeReplay.StatusCode != http.StatusOK || !bytes.Equal(revokeReplayRaw, revokeRaw) {
+		t.Fatalf("revoke idempotency replay mismatch: status=%d got=%s want=%s", revokeReplay.StatusCode, revokeReplayRaw, revokeRaw)
+	}
+
+	// Different idempotency_key on revoked grant -> 404 NOT_FOUND.
+	revokeAgain := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/grants/"+approved.Grant.GrantID+"/revoke",
+		`{"idempotency_key":"op:revoke-2"}`, time.Now().UTC(), "")
+	revokeAgainRaw := readBody(t, revokeAgain)
+	if revokeAgain.StatusCode != http.StatusNotFound || !strings.Contains(string(revokeAgainRaw), `"NOT_FOUND"`) {
+		t.Fatalf("expected 404 NOT_FOUND on second revoke, got %d: %s", revokeAgain.StatusCode, revokeAgainRaw)
+	}
+
+	// Token is immediately rejected on /agent/me.
+	meReq, _ := http.NewRequest(http.MethodGet, h.server.URL+"/rooms/stable/agent/me", nil)
+	meReq.Header.Set("Authorization", "Bearer "+pickup.Token)
+	meResp, err := h.client.Do(meReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, meResp)
+	if meResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected revoked token to get 401, got %d", meResp.StatusCode)
+	}
+
+	// 12. Deny flow + idempotency + 409/410/404.
+	create2Resp, err := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"bot2: check"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created2 struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(readBody(t, create2Resp), &created2); err != nil {
+		t.Fatal(err)
+	}
+	hub.waitEvent(t, "request.created", 2*time.Second)
+
+	denyBody := `{"actor":{"id":"u_1","label":"@owner","source":"hub_action"},"idempotency_key":"op:deny-1","reason":"nope"}`
+	denyResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created2.RequestID+"/deny", denyBody, time.Now().UTC(), "")
+	denyRaw := readBody(t, denyResp)
+	if denyResp.StatusCode != http.StatusOK || !strings.Contains(string(denyRaw), `"status":"denied"`) {
+		t.Fatalf("deny failed: %d %s", denyResp.StatusCode, denyRaw)
+	}
+	hub.assertNoEvent(t, 120*time.Millisecond)
+
+	// Replay deny -> cached 200.
+	denyReplay := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created2.RequestID+"/deny", denyBody, time.Now().UTC(), "")
+	denyReplayRaw := readBody(t, denyReplay)
+	if denyReplay.StatusCode != http.StatusOK || !bytes.Equal(denyReplayRaw, denyRaw) {
+		t.Fatalf("deny replay mismatch: status=%d got=%s want=%s", denyReplay.StatusCode, denyReplayRaw, denyRaw)
+	}
+	// Different idempotency_key -> 409.
+	denyConflict := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created2.RequestID+"/deny", `{"idempotency_key":"op:deny-2"}`, time.Now().UTC(), "")
+	readBody(t, denyConflict)
+	if denyConflict.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 on already-denied request, got %d", denyConflict.StatusCode)
+	}
+	// Unknown request -> 404.
+	notFound := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/does-not-exist/deny", `{"idempotency_key":"op:nf"}`, time.Now().UTC(), "")
+	readBody(t, notFound)
+	if notFound.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown request, got %d", notFound.StatusCode)
+	}
+}
+
+func TestOutboundEventsLifecycleAndTimers(t *testing.T) {
+	secret := "outbound-events-test-secret"
+	hub := newFakeApprovalHub(t, secret, "neko-svc")
+	h := newAdapterHarness(t, "https://neko.example.test/rooms/", hub.server.URL, "neko-svc", secret)
+
+	// 1. Create -> PATCH (request.updated) -> Local Web UI Approve (request.resolved) -> Web UI PATCH (grant.updated) -> Agent PATCH /agent/me (grant.updated) -> Web UI DELETE (grant.revoked).
+	createResp, err := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"botA: initial","ttl_seconds":3600,"sliding":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req1 struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(readBody(t, createResp), &req1); err != nil {
+		t.Fatal(err)
+	}
+	evt := hub.waitEvent(t, "request.created", 2*time.Second)
+	if evt.Headers.Get("x-approval-service") != "neko-svc" {
+		t.Fatalf("unexpected service header: %q", evt.Headers.Get("x-approval-service"))
+	}
+
+	patchReq, _ := http.NewRequest(http.MethodPatch, h.server.URL+"/rooms/stable/agent/requests/"+req1.RequestID,
+		strings.NewReader(`{"label":"botA: updated purpose","ttl_seconds":7200,"sliding":true}`))
+	patchReq.Header.Set("Authorization", "Bearer "+req1.PollToken)
+	patchResp, err := h.client.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, patchResp)
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH pending request failed: %d", patchResp.StatusCode)
+	}
+	updEvt := hub.waitEvent(t, "request.updated", 2*time.Second)
+	if updEvt.Event.Request == nil || updEvt.Event.Request.Purpose != "updated purpose" || updEvt.Event.Request.RequestedTTLSeconds != 7200 {
+		t.Fatalf("unexpected request.updated event: %s", updEvt.RawBody)
+	}
+	if strings.Contains(string(updEvt.RawBody), req1.PollToken) {
+		t.Fatal("poll_token leaked in request.updated")
+	}
+
+	// Local Web UI Approve -> request.resolved (approved, web-admin, includes grant without token).
+	webApproveResp, err := h.client.Post(h.server.URL+"/manage/api/agent/rooms/stable/requests/"+req1.RequestID+"/approve", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keyMeta KeyMetadata
+	if err := json.Unmarshal(readBody(t, webApproveResp), &keyMeta); err != nil {
+		t.Fatal(err)
+	}
+	resEvt := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	if resEvt.Event.Request == nil || resEvt.Event.Request.Status != "approved" || resEvt.Event.Request.ResolvedBy != "web-admin" ||
+		resEvt.Event.Grant == nil || resEvt.Event.Grant.GrantID != keyMeta.KeyID || resEvt.Event.Grant.RequestID != req1.RequestID {
+		t.Fatalf("unexpected web-approve request.resolved event: %s", resEvt.RawBody)
+	}
+
+	// Pick up token to verify zero secret leak and test PATCH /agent/me.
+	pollReq, _ := http.NewRequest(http.MethodGet, h.server.URL+"/rooms/stable/agent/requests/"+req1.RequestID, nil)
+	pollReq.Header.Set("Authorization", "Bearer "+req1.PollToken)
+	pollResp, _ := h.client.Do(pollReq)
+	var pickup struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(readBody(t, pollResp), &pickup)
+	if strings.Contains(string(resEvt.RawBody), pickup.Token) {
+		t.Fatal("CRITICAL: bearer token leaked in request.resolved event")
+	}
+
+	// Local Web UI PATCH key -> grant.updated.
+	webPatchReq, _ := http.NewRequest(http.MethodPatch, h.server.URL+"/manage/api/agent/rooms/stable/keys/"+keyMeta.KeyID, strings.NewReader(`{"ttl_seconds":28800,"sliding":false}`))
+	webPatchResp, err := h.client.Do(webPatchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, webPatchResp)
+	if webPatchResp.StatusCode != http.StatusOK {
+		t.Fatalf("web PATCH key failed: %d", webPatchResp.StatusCode)
+	}
+	grantUpd1 := hub.waitEvent(t, "grant.updated", 2*time.Second)
+	if grantUpd1.Event.Grant == nil || grantUpd1.Event.Grant.TTLSeconds != 28800 || grantUpd1.Event.Grant.RequestID != req1.RequestID {
+		t.Fatalf("unexpected web grant.updated event: %s", grantUpd1.RawBody)
+	}
+
+	// Agent PATCH /rooms/stable/agent/me -> grant.updated.
+	mePatchReq, _ := http.NewRequest(http.MethodPatch, h.server.URL+"/rooms/stable/agent/me", strings.NewReader(`{"label":"botA: new task"}`))
+	mePatchReq.Header.Set("Authorization", "Bearer "+pickup.Token)
+	mePatchResp, err := h.client.Do(mePatchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, mePatchResp)
+	if mePatchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH /agent/me failed: %d", mePatchResp.StatusCode)
+	}
+	grantUpd2 := hub.waitEvent(t, "grant.updated", 2*time.Second)
+	if grantUpd2.Event.Grant == nil || grantUpd2.Event.Grant.Purpose != "new task" {
+		t.Fatalf("unexpected agent/me grant.updated event: %s", grantUpd2.RawBody)
+	}
+	if strings.Contains(string(grantUpd2.RawBody), pickup.Token) {
+		t.Fatal("CRITICAL: bearer token leaked in grant.updated event")
+	}
+
+	// Local Web UI DELETE key -> grant.revoked (revoked, web-admin).
+	webDelReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/manage/api/agent/rooms/stable/keys/"+keyMeta.KeyID, nil)
+	webDelResp, err := h.client.Do(webDelReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, webDelResp)
+	if webDelResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("web DELETE key failed: %d", webDelResp.StatusCode)
+	}
+	revEvt := hub.waitEvent(t, "grant.revoked", 2*time.Second)
+	if revEvt.Event.Grant == nil || revEvt.Event.Grant.Status != "revoked" || revEvt.Event.Grant.RevokedBy != "web-admin" {
+		t.Fatalf("unexpected grant.revoked event: %s", revEvt.RawBody)
+	}
+
+	// 2. Local Web UI Deny -> request.resolved (denied, web-admin).
+	c2, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"botB: deny me"}`))
+	var req2 struct {
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(readBody(t, c2), &req2)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	d2, _ := h.client.Post(h.server.URL+"/manage/api/agent/rooms/stable/requests/"+req2.RequestID+"/deny", "application/json", nil)
+	readBody(t, d2)
+	denyEvt := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	if denyEvt.Event.Request == nil || denyEvt.Event.Request.Status != "denied" || denyEvt.Event.Request.ResolvedBy != "web-admin" {
+		t.Fatalf("unexpected web-deny event: %s", denyEvt.RawBody)
+	}
+
+	// 3. Agent withdraw DELETE -> request.resolved (cancelled, requester).
+	c3, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"botC: cancel me"}`))
+	var req3 struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	_ = json.Unmarshal(readBody(t, c3), &req3)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	delReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/rooms/stable/agent/requests/"+req3.RequestID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+req3.PollToken)
+	delResp, _ := h.client.Do(delReq)
+	readBody(t, delResp)
+	cancelEvt := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	if cancelEvt.Event.Request == nil || cancelEvt.Event.Request.Status != "cancelled" || cancelEvt.Event.Request.ResolvedBy != "requester" {
+		t.Fatalf("unexpected cancel event: %s", cancelEvt.RawBody)
+	}
+
+	// 4. Pending request expiry timer fires promptly -> request.resolved (expired, system), AND Hub approve returns 410 EXPIRED!
+	h.manager.approvals.mu.Lock()
+	h.manager.approvals.requestTTL = 120 * time.Millisecond
+	h.manager.approvals.mu.Unlock()
+	c4, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"botD: expire me"}`))
+	var req4 struct {
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(readBody(t, c4), &req4)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	expReqEvt := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	if expReqEvt.Event.Request == nil || expReqEvt.Event.Request.RequestID != req4.RequestID ||
+		expReqEvt.Event.Request.Status != "expired" || expReqEvt.Event.Request.ResolvedBy != "system" {
+		t.Fatalf("unexpected pending-expiry event: %s", expReqEvt.RawBody)
+	}
+	goneResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+req4.RequestID+"/approve", `{"idempotency_key":"op:gone"}`, time.Now().UTC(), "")
+	goneRaw := readBody(t, goneResp)
+	if goneResp.StatusCode != http.StatusGone || !strings.Contains(string(goneRaw), `"EXPIRED"`) {
+		t.Fatalf("expected 410 EXPIRED on expired request, got %d: %s", goneResp.StatusCode, goneRaw)
+	}
+
+	// 5. Grant expiry timer fires promptly -> grant.revoked (expired, system).
+	h.manager.approvals.mu.Lock()
+	h.manager.approvals.requestTTL = defaultRequestTTL
+	h.manager.approvals.mu.Unlock()
+	c5, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"botE: short grant","ttl_seconds":1}`))
+	var req5 struct {
+		RequestID string `json:"request_id"`
+	}
+	_ = json.Unmarshal(readBody(t, c5), &req5)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	app5 := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+req5.RequestID+"/approve", `{"idempotency_key":"op:short"}`, time.Now().UTC(), "")
+	var app5Body struct {
+		Grant adapterGrantPayload `json:"grant"`
+	}
+	_ = json.Unmarshal(readBody(t, app5), &app5Body)
+	expGrantEvt := hub.waitEvent(t, "grant.revoked", 3*time.Second)
+	if expGrantEvt.Event.Grant == nil || expGrantEvt.Event.Grant.GrantID != app5Body.Grant.GrantID ||
+		expGrantEvt.Event.Grant.Status != "expired" || expGrantEvt.Event.Grant.RevokedBy != "system" {
+		t.Fatalf("unexpected grant-expiry event: %s", expGrantEvt.RawBody)
+	}
+}
+
+func TestOutboundPusherNonBlockingWhenHubSlowAndNoEventsOnShutdown(t *testing.T) {
+	secret := "slow-hub-secret"
+	hub := newFakeApprovalHub(t, secret, "neko")
+	hub.mu.Lock()
+	hub.delay = 1500 * time.Millisecond
+	hub.mu.Unlock()
+
+	h := newAdapterHarness(t, "", hub.server.URL, "neko", secret)
+
+	// Request creation must return immediately even when Hub is slow, and GET /requests must not panic when publicURL == nil!
+	start := time.Now()
+	resp, err := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"fast-agent: task"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	var created struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(readBody(t, resp), &created); err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d", resp.StatusCode)
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("request creation blocked on slow Hub (%v)", elapsed)
+	}
+
+	// GET /requests with nil publicURL must succeed and use captured approvalURL without panicking.
+	listResp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "")
+	listRaw := readBody(t, listResp)
+	if listResp.StatusCode != http.StatusOK || !strings.Contains(string(listRaw), "/manage/?agent=stable") {
+		t.Fatalf("GET /requests without publicURL failed: %d %s", listResp.StatusCode, listRaw)
+	}
+
+	// Approve via Hub so an active grant exists, then shut down gracefully:
+	// Shutdown must NOT emit grant.revoked for the active grant!
+	appResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+created.RequestID+"/approve", `{"idempotency_key":"op:s1"}`, time.Now().UTC(), "")
+	readBody(t, appResp)
+	if appResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve failed: %d", appResp.StatusCode)
+	}
+
+	hub.mu.Lock()
+	hub.delay = 0
+	hub.mu.Unlock()
+	h.manager.Shutdown()
+
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	for _, evt := range hub.events {
+		if evt.Event.EventType == "grant.revoked" {
+			t.Fatalf("graceful shutdown must not emit grant.revoked: %s", evt.RawBody)
+		}
+	}
+}

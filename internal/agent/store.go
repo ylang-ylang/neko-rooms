@@ -24,6 +24,7 @@ type persistedKeyStore struct {
 // key — NEVER the plaintext bearer token.
 type persistedKey struct {
 	KeyID       string     `json:"key_id"`
+	RequestID   string     `json:"request_id,omitempty"`
 	TokenHash   string     `json:"token_hash"`
 	RoomName    string     `json:"room_name"`
 	Label       string     `json:"label"`
@@ -142,6 +143,7 @@ func (s *keyStore) load(now time.Time) ([]*keyRecord, bool, error) {
 		loaded = append(loaded, &keyRecord{
 			metadata: KeyMetadata{
 				KeyID:       item.KeyID,
+				RequestID:   item.RequestID,
 				RoomName:    item.RoomName,
 				Label:       item.Label,
 				CreatedAt:   item.CreatedAt.UTC(),
@@ -236,6 +238,7 @@ func toPersistedKeys(byID map[string]*keyRecord) []persistedKey {
 		}
 		keys = append(keys, persistedKey{
 			KeyID:       record.metadata.KeyID,
+			RequestID:   record.metadata.RequestID,
 			TokenHash:   hex.EncodeToString(record.hash[:]),
 			RoomName:    record.metadata.RoomName,
 			Label:       record.metadata.Label,

@@ -2,12 +2,17 @@ package server
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/m1k1o/neko-rooms/internal/agent"
 	"github.com/m1k1o/neko-rooms/internal/api"
@@ -343,4 +348,86 @@ func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
 	if deleted.Code != http.StatusOK || !strings.Contains(deleted.Body.String(), `"status":"cancelled"`) {
 		t.Fatalf("DELETE pending request failed: %d %s", deleted.Code, deleted.Body.String())
 	}
+}
+
+func TestApprovalAdapterRoutingAndAuthIsolation(t *testing.T) {
+	t.Run("unconfigured adapter fails closed with 404 JSON and never hits proxy or owner auth", func(t *testing.T) {
+		var authCalls atomic.Int64
+		proxyAuth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authCalls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer proxyAuth.Close()
+
+		rooms := agentTestRooms{}
+		agentManager, err := agent.New(rooms, "https://neko.example.test/rooms/", "/manage")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer agentManager.Shutdown()
+
+		manager := New(api.New(rooms, nil, agentManager), &config.Room{}, &config.Server{
+			Admin: config.Admin{PathPrefix: "/manage", ProxyAuth: proxyAuth.URL},
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTeapot)
+		}), agentManager)
+
+		w := httptest.NewRecorder()
+		manager.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/approval-adapter/v1/requests?status=pending", nil))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 when unconfigured, got %d: %s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Header().Get("Content-Type"), "application/json") || !strings.Contains(w.Body.String(), `"NOT_FOUND"`) {
+			t.Fatalf("expected JSON NOT_FOUND from manager (not proxy), got ct=%q body=%s", w.Header().Get("Content-Type"), w.Body.String())
+		}
+		if authCalls.Load() != 0 {
+			t.Fatal("approval adapter route must not invoke native proxy auth")
+		}
+	})
+
+	t.Run("configured adapter verifies HMAC outside owner auth", func(t *testing.T) {
+		secretBytes := []byte("server-route-test-secret-32bytes")
+		secret := "whsec_" + base64.StdEncoding.EncodeToString(secretBytes)
+		rooms := agentTestRooms{}
+		agentManager, err := agent.NewWithOptions(rooms, agent.Options{
+			PublicURL:            "https://neko.example.test/rooms/",
+			AdminPathPrefix:      "/manage",
+			ApprovalHubURL:       "https://hub.example.test",
+			ApprovalHubServiceID: "neko",
+			ApprovalHubSecret:    secret,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer agentManager.Shutdown()
+
+		manager := New(api.New(rooms, nil, agentManager), &config.Room{}, &config.Server{
+			Admin: config.Admin{PathPrefix: "/manage", AuthMode: "form", Username: "native-admin", Password: "native-password"},
+		}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusTeapot)
+		}), agentManager)
+
+		// Unsigned request -> 401 JSON (never redirects to /manage/auth/login or hits proxy 418).
+		wUnsigned := httptest.NewRecorder()
+		manager.router.ServeHTTP(wUnsigned, httptest.NewRequest(http.MethodGet, "/approval-adapter/v1/requests?status=pending", nil))
+		if wUnsigned.Code != http.StatusUnauthorized || !strings.Contains(wUnsigned.Body.String(), `"UNAUTHORIZED"`) {
+			t.Fatalf("expected 401 UNAUTHORIZED for unsigned request, got %d: %s", wUnsigned.Code, wUnsigned.Body.String())
+		}
+
+		// Properly signed GET -> 200 JSON without any owner session cookie.
+		req := httptest.NewRequest(http.MethodGet, "/approval-adapter/v1/requests?status=pending", nil)
+		id := "msg_server_test"
+		ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		mac := hmac.New(sha256.New, secretBytes)
+		mac.Write([]byte(id + "." + ts + "."))
+		req.Header.Set("webhook-id", id)
+		req.Header.Set("webhook-timestamp", ts)
+		req.Header.Set("webhook-signature", "v1,"+base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+
+		wSigned := httptest.NewRecorder()
+		manager.router.ServeHTTP(wSigned, req)
+		if wSigned.Code != http.StatusOK || !strings.Contains(wSigned.Body.String(), `"requests":[]`) {
+			t.Fatalf("expected 200 OK for signed request, got %d: %s", wSigned.Code, wSigned.Body.String())
+		}
+	})
 }

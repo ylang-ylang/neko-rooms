@@ -439,3 +439,45 @@ func TestConcurrentPersistenceUpdatesRemainConsistent(t *testing.T) {
 		}
 	}
 }
+
+func TestPersistentKeyPreservesRequestIDAcrossRestart(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "agent-keys.json")
+	f := newFakeChromium(t, "original")
+	h1 := newPersistentHarness(t, storePath, map[string]*fakeChromium{"aaaaaaaaaaaa:9223": f})
+
+	// Create and approve via the normal request flow so RequestID is recorded on the key.
+	createRaw := h1.request(t, "POST", "/rooms/stable/agent/requests", `{"label":"bot: restart check","ttl_seconds":3600}`, "", http.StatusCreated)
+	var created struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(createRaw, &created); err != nil {
+		t.Fatal(err)
+	}
+	approveRaw := h1.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+created.RequestID+"/approve", `{}`, "", http.StatusOK)
+	var approved KeyMetadata
+	if err := json.Unmarshal(approveRaw, &approved); err != nil {
+		t.Fatal(err)
+	}
+	if approved.RequestID != created.RequestID {
+		t.Fatalf("expected approved key RequestID=%q, got %q", created.RequestID, approved.RequestID)
+	}
+	h1.manager.Shutdown()
+	h1.server.Close()
+
+	// Verify disk JSON contains request_id and reloads cleanly into a new Manager.
+	doc, _ := readPersistedStore(t, storePath)
+	if len(doc.Keys) != 1 || doc.Keys[0].RequestID != created.RequestID {
+		t.Fatalf("expected persisted request_id=%q, got %+v", created.RequestID, doc.Keys)
+	}
+	h2 := newPersistentHarness(t, storePath, map[string]*fakeChromium{"aaaaaaaaaaaa:9223": f})
+	listRaw := h2.request(t, "GET", "/manage/api/agent/keys", "", "", http.StatusOK)
+	var list struct {
+		Keys []KeyMetadata `json:"keys"`
+	}
+	if err := json.Unmarshal(listRaw, &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Keys) != 1 || list.Keys[0].RequestID != created.RequestID {
+		t.Fatalf("expected reloaded key RequestID=%q, got %+v", created.RequestID, list.Keys)
+	}
+}

@@ -31,6 +31,7 @@ type Manager struct {
 	rooms       roomLookup
 	registry    *registry
 	approvals   *approvalStore
+	adapter     *approvalAdapter
 	publicURL   *url.URL
 	adminPrefix string
 	transport   *http.Transport
@@ -38,9 +39,13 @@ type Manager struct {
 }
 
 type Options struct {
-	PublicURL       string
-	AdminPathPrefix string
-	KeyStorePath    string
+	PublicURL            string
+	AdminPathPrefix      string
+	KeyStorePath         string
+	ApprovalHubURL       string
+	ApprovalHubServiceID string
+	ApprovalHubSecret    string
+	ApprovalHubClient    *http.Client
 }
 
 func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manager, error) {
@@ -65,20 +70,19 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 		base.Path = strings.TrimRight(base.Path, "/") + "/"
 		base.RawPath = ""
 	}
+	adapter, err := newApprovalAdapter(opts.ApprovalHubURL, opts.ApprovalHubServiceID, opts.ApprovalHubSecret, opts.ApprovalHubClient)
+	if err != nil {
+		return nil, err
+	}
 	rawPrefix := "/"
 	if opts.AdminPathPrefix != "" {
 		rawPrefix = opts.AdminPathPrefix
 	}
 	cleanPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawPrefix)), "/")
-	reg, err := newRegistryWithStore(opts.KeyStorePath)
-	if err != nil {
-		return nil, err
-	}
 	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	return &Manager{
+	m := &Manager{
 		rooms:       rooms,
-		registry:    reg,
-		approvals:   newApprovalStore(),
+		adapter:     adapter,
 		publicURL:   base,
 		adminPrefix: cleanPrefix,
 		transport: &http.Transport{
@@ -87,7 +91,27 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 			IdleConnTimeout:       30 * time.Second,
 		},
 		dialer: websocket.Dialer{NetDialContext: dial, HandshakeTimeout: 10 * time.Second},
-	}, nil
+	}
+	reg, err := newRegistryWithHooks(
+		opts.KeyStorePath,
+		func(meta KeyMetadata, reason keyInvalidationReason) {
+			if reason == keyInvalidatedExpired {
+				m.emitGrantRevoked(meta, "expired", "system", "Grant expired")
+			}
+		},
+		func(meta KeyMetadata) {
+			m.emitGrantUpdated(meta)
+		},
+	)
+	if err != nil {
+		adapter.shutdown()
+		return nil, err
+	}
+	m.registry = reg
+	m.approvals = newApprovalStoreWithHooks(func(meta PendingRequestMetadata) {
+		m.emitRequestResolved(meta.RequestID, "expired", "system", "Request expired", nil)
+	})
+	return m, nil
 }
 
 func (m *Manager) ActiveKeyCount() int {
@@ -118,6 +142,7 @@ func (m *Manager) Mount(r chi.Router) {
 func (m *Manager) Shutdown() {
 	m.approvals.shutdown()
 	m.registry.shutdown()
+	m.adapter.shutdown()
 	m.transport.CloseIdleConnections()
 }
 
@@ -262,7 +287,8 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	metadata, err := m.approvals.approve(room, chi.URLParam(r, "requestID"), label, ttlOverride, slidingOverride, base.String(), m.registry)
+	requestID := chi.URLParam(r, "requestID")
+	metadata, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), m.registry)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -276,6 +302,7 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	m.emitRequestResolved(requestID, "approved", "web-admin", "Approved on service UI", &metadata)
 	writeJSON(w, http.StatusOK, metadata)
 }
 
@@ -284,7 +311,8 @@ func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
 	if _, ok := m.lookupRoom(w, r, room); !ok {
 		return
 	}
-	err := m.approvals.deny(room, chi.URLParam(r, "requestID"))
+	requestID := chi.URLParam(r, "requestID")
+	err := m.approvals.deny(room, requestID)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -298,6 +326,7 @@ func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	m.emitRequestResolved(requestID, "denied", "web-admin", "Denied on service UI", nil)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -366,7 +395,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approvalLink := m.approvalURLFromRoomBase(base, room)
-	meta, pollToken, retryAfter, err := m.approvals.create(room, label, requestedTTL, requestedSliding)
+	meta, pollToken, retryAfter, err := m.approvals.createWithURLs(room, label, requestedTTL, requestedSliding, base.String(), approvalLink)
 	if err != nil {
 		if errors.Is(err, errTooManyRequests) {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -376,6 +405,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to create approval request", http.StatusServiceUnavailable)
 		return
 	}
+	m.emitRequestCreated(meta, approvalLink)
 	pollURL := base.String() + "agent/requests/" + meta.RequestID
 	identity := m.pendingRequestIdentityWithBase(base.String(), room, meta.RequestID, meta.Label, requestStatusPending)
 	setAgentIdentityHeaders(w.Header(), identity)
@@ -604,6 +634,15 @@ func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, re
 	}
 	switch res.status {
 	case requestStatusPending:
+		m.emitRequestUpdated(PendingRequestMetadata{
+			RequestID:           res.requestID,
+			UserCode:            res.userCode,
+			RoomName:            res.roomName,
+			Label:               res.label,
+			RequestedTTLSeconds: res.requestedTTLSeconds,
+			RequestedSliding:    res.requestedSliding,
+			ExpiresAt:           res.expiresAt,
+		}, m.serviceWebURL(r, res.roomName, res.approvalURL))
 		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, requestStatusPending)
 		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusOK, struct {
@@ -699,6 +738,7 @@ func (m *Manager) handleCancelRequest(w http.ResponseWriter, r *http.Request, re
 	statusCode := http.StatusGone
 	if transitioned {
 		statusCode = http.StatusOK
+		m.emitRequestResolved(res.requestID, "cancelled", "requester", "Cancelled by requester", nil)
 	}
 	writeJSON(w, statusCode, struct {
 		Status        requestStatus `json:"status"`
@@ -783,6 +823,7 @@ func (m *Manager) handleAgentMe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		m.approvals.syncPickupForKey(meta)
+		m.emitGrantUpdated(meta)
 	}
 	identity := m.activeKeyIdentity(r, meta)
 	setAgentIdentityHeaders(w.Header(), identity)
@@ -877,17 +918,20 @@ func (m *Manager) updateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m.approvals.syncPickupForKey(updated)
+	m.emitGrantUpdated(updated)
 	writeJSON(w, http.StatusOK, updated)
 }
 
 func (m *Manager) revokeKey(w http.ResponseWriter, r *http.Request) {
 	// A deleted/recreated container must not prevent revocation of its keys.
 	keyID := chi.URLParam(r, "keyID")
-	if !m.registry.revoke(chi.URLParam(r, "roomName"), keyID) {
+	revokedMeta, ok := m.registry.revokeWithMeta(chi.URLParam(r, "roomName"), keyID)
+	if !ok {
 		http.Error(w, "temporary key not found in this room", http.StatusNotFound)
 		return
 	}
 	m.approvals.wipePickupForKey(keyID)
+	m.emitGrantRevoked(revokedMeta, "revoked", "web-admin", "Revoked on service UI")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -916,6 +960,9 @@ func (m *Manager) roomURL(r *http.Request, room string) (*url.URL, error) {
 	if m.publicURL != nil {
 		base = *m.publicURL
 	} else {
+		if r == nil {
+			return nil, errors.New("public URL is unavailable without request context")
+		}
 		base.Scheme = "http"
 		if r.TLS != nil {
 			base.Scheme = "https"

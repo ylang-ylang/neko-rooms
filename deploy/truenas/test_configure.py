@@ -117,6 +117,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("proxy_set_header X-Forwarded-Proto http", (state / "nginx.conf").read_text())
         room_location = (state / "nginx.conf").read_text().split("location /room/ {", 1)[1].split("}", 1)[0]
         self.assertNotIn("proxy_set_header", room_location)  # Preserve inherited WebSocket headers.
+        adapter_location = (state / "nginx.conf").read_text().split("location /approval-adapter/ {", 1)[1].split("}", 1)[0]
+        self.assertIn("proxy_pass $manager$request_uri;", adapter_location)
+        self.assertNotIn("proxy_set_header", adapter_location)
+        self.assertNotIn("sub_filter", adapter_location)
+        self.assertNotIn("limit_req", adapter_location)
         ice = json.loads(model["services"]["neko-rooms"]["environment"]["NEKO_ROOMS_RELAY_ICE_SERVERS_FRONTEND"])
         self.assertEqual(ice[0]["urls"], ["turn:neko.private.test:22222?transport=tcp"])
         self.assertEqual((state / "turn-credentials.json").read_bytes(), credentials)
@@ -295,6 +300,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("proxy_set_header X-Forwarded-Proto https;", nginx)
         self.assertIn("proxy_set_header X-Forwarded-Port 22222;", nginx)
         self.assertIn("location /room/", nginx)
+        adapter_location = nginx.split("location /approval-adapter/ {", 1)[1].split("}", 1)[0]
+        self.assertIn("proxy_pass $manager$request_uri;", adapter_location)
+        self.assertNotIn("proxy_set_header", adapter_location)
+        self.assertNotIn("sub_filter", adapter_location)
+        self.assertNotIn("limit_req", adapter_location)
         manage_login = nginx.split("location = /manage/auth/login {", 1)[1].split("}", 1)[0]
         self.assertNotIn("proxy_set_header", manage_login)
         self.assertIn("limit_req zone=neko_manage_login", manage_login)

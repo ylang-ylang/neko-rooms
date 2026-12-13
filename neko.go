@@ -154,9 +154,12 @@ func (main *MainCtx) Start() {
 		keyStorePath = filepath.Join(main.Configs.Room.StorageInternal, "agent-keys.json")
 	}
 	main.agentManager, err = agent.NewWithOptions(main.roomManager, agent.Options{
-		PublicURL:       main.Configs.Server.AgentPublicURL,
-		AdminPathPrefix: main.Configs.Server.Admin.PathPrefix,
-		KeyStorePath:    keyStorePath,
+		PublicURL:            main.Configs.Server.AgentPublicURL,
+		AdminPathPrefix:      main.Configs.Server.Admin.PathPrefix,
+		KeyStorePath:         keyStorePath,
+		ApprovalHubURL:       main.Configs.Server.ApprovalHub.URL,
+		ApprovalHubServiceID: main.Configs.Server.ApprovalHub.ServiceID,
+		ApprovalHubSecret:    main.Configs.Server.ApprovalHub.Secret,
 	})
 	if err != nil {
 		main.logger.Panic().Err(err).Msg("invalid Agent CDP configuration")
@@ -168,6 +171,14 @@ func (main *MainCtx) Start() {
 			Msg("persistent agent key store enabled")
 	} else {
 		main.logger.Warn().Msg("persistent agent key store disabled (storage unavailable); approved keys will stay in memory only")
+	}
+	if main.agentManager.ApprovalAdapterEnabled() {
+		main.logger.Info().
+			Str("hub_url", main.Configs.Server.ApprovalHub.URL).
+			Str("service_id", main.Configs.Server.ApprovalHub.ServiceID).
+			Msg("approval adapter v1 enabled")
+	} else {
+		main.logger.Info().Msg("approval adapter v1 disabled (hub url or secret not configured)")
 	}
 
 	main.apiManager = api.New(
