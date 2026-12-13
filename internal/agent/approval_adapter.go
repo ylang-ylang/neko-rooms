@@ -29,7 +29,8 @@ const (
 	approvalAdapterDefaultServiceID = "neko"
 	approvalAdapterMaxBodyBytes     = 16384
 	approvalWebhookToleranceSeconds = 300
-	approvalEventHTTPTimeout        = 3 * time.Second
+	approvalEventHTTPTimeout        = 10 * time.Second
+	approvalEventMaxAttempts        = 3
 	approvalEventQueueSize          = 256
 	approvalEventShutdownDrain      = 2 * time.Second
 	approvalIdempotencyTTL          = 10 * time.Minute
@@ -38,6 +39,11 @@ const (
 	defaultRequesterLabel = "Agent"
 	defaultRequestPurpose = "Browser room CDP access"
 )
+
+var defaultApprovalEventRetryBackoffs = []time.Duration{
+	500 * time.Millisecond,
+	1500 * time.Millisecond,
+}
 
 type rawBodyContextKey struct{}
 
@@ -95,7 +101,9 @@ func newApprovalAdapter(rawURL, rawServiceID, rawSecret string, customClient *ht
 	base := strings.TrimRight(parsedURL.String(), "/")
 	client := customClient
 	if client == nil {
-		client = &http.Client{Timeout: approvalEventHTTPTimeout}
+		// Per-attempt timeouts are enforced via reqCtx using pusher.httpTimeout
+		// so tests can override the delivery timeout without mutating client state.
+		client = &http.Client{}
 	}
 	adapter.enabled = true
 	adapter.cfg = approvalAdapterConfig{
@@ -372,28 +380,65 @@ type approvalEventEnvelope struct {
 }
 
 type approvalEventPusher struct {
-	cfg    approvalAdapterConfig
-	now    func() time.Time
-	mu     sync.Mutex
-	closed bool
-	queue  chan approvalEventEnvelope
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
+	cfg           approvalAdapterConfig
+	now           func() time.Time
+	httpTimeout   time.Duration
+	maxAttempts   int
+	retryBackoffs []time.Duration
+	shutdownDrain time.Duration
+	mu            sync.Mutex
+	closed        bool
+	stopping      chan struct{}
+	queue         chan approvalEventEnvelope
+	ctx           context.Context
+	cancel        context.CancelFunc
+	done          chan struct{}
 }
 
 func newApprovalEventPusher(cfg approvalAdapterConfig, nowFn func() time.Time) *approvalEventPusher {
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
 	ctx, cancel := context.WithCancel(context.Background())
+	backoffs := make([]time.Duration, len(defaultApprovalEventRetryBackoffs))
+	copy(backoffs, defaultApprovalEventRetryBackoffs)
 	p := &approvalEventPusher{
-		cfg:    cfg,
-		now:    nowFn,
-		queue:  make(chan approvalEventEnvelope, approvalEventQueueSize),
-		ctx:    ctx,
-		cancel: cancel,
-		done:   make(chan struct{}),
+		cfg:           cfg,
+		now:           nowFn,
+		httpTimeout:   approvalEventHTTPTimeout,
+		maxAttempts:   approvalEventMaxAttempts,
+		retryBackoffs: backoffs,
+		shutdownDrain: approvalEventShutdownDrain,
+		stopping:      make(chan struct{}),
+		queue:         make(chan approvalEventEnvelope, approvalEventQueueSize),
+		ctx:           ctx,
+		cancel:        cancel,
+		done:          make(chan struct{}),
 	}
 	go p.run()
 	return p
+}
+
+func (p *approvalEventPusher) setDeliveryPolicy(httpTimeout time.Duration, maxAttempts int, retryBackoffs []time.Duration, shutdownDrain time.Duration) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if httpTimeout > 0 {
+		p.httpTimeout = httpTimeout
+	}
+	if maxAttempts > 0 {
+		p.maxAttempts = maxAttempts
+	}
+	if retryBackoffs != nil {
+		cp := make([]time.Duration, len(retryBackoffs))
+		copy(cp, retryBackoffs)
+		p.retryBackoffs = cp
+	}
+	if shutdownDrain > 0 {
+		p.shutdownDrain = shutdownDrain
+	}
 }
 
 func (p *approvalEventPusher) enqueue(evt approvalEventEnvelope) {
@@ -423,10 +468,15 @@ func (p *approvalEventPusher) shutdown() {
 		return
 	}
 	p.closed = true
+	close(p.stopping)
 	close(p.queue)
+	drainTimeout := p.shutdownDrain
 	p.mu.Unlock()
 
-	timer := time.NewTimer(approvalEventShutdownDrain)
+	if drainTimeout <= 0 {
+		drainTimeout = approvalEventShutdownDrain
+	}
+	timer := time.NewTimer(drainTimeout)
 	defer timer.Stop()
 	select {
 	case <-p.done:
@@ -446,22 +496,58 @@ func (p *approvalEventPusher) run() {
 	}
 }
 
-func (p *approvalEventPusher) deliver(evt approvalEventEnvelope) {
-	body, err := json.Marshal(evt)
-	if err != nil {
-		log.Error().Err(err).Str("event_type", evt.EventType).Msg("failed to encode approval hub event")
-		return
+func isRetryableApprovalStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode >= 500
+}
+
+func retryBackoffForAttempt(backoffs []time.Duration, attempt int) time.Duration {
+	if len(backoffs) == 0 || attempt <= 0 {
+		return 0
 	}
-	reqCtx, cancel := context.WithTimeout(p.ctx, approvalEventHTTPTimeout)
+	idx := attempt - 1
+	if idx >= len(backoffs) {
+		idx = len(backoffs) - 1
+	}
+	if backoffs[idx] < 0 {
+		return 0
+	}
+	return backoffs[idx]
+}
+
+func (p *approvalEventPusher) waitBackoff(d time.Duration) bool {
+	select {
+	case <-p.ctx.Done():
+		return false
+	case <-p.stopping:
+		return false
+	default:
+	}
+	if d <= 0 {
+		return true
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-p.ctx.Done():
+		return false
+	case <-p.stopping:
+		return false
+	}
+}
+
+func (p *approvalEventPusher) deliverAttempt(eventType string, body []byte, timeout time.Duration, nowFn func() time.Time) (status int, fatal bool, err error) {
+	reqCtx, cancel := context.WithTimeout(p.ctx, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, p.cfg.eventsURL, bytes.NewReader(body))
 	if err != nil {
-		log.Error().Err(err).Str("event_type", evt.EventType).Msg("failed to construct approval hub event request")
-		return
+		log.Error().Err(err).Str("event_type", eventType).Msg("failed to construct approval hub event request")
+		return 0, true, err
 	}
 	webhookID := randomPrefixedID("msg_")
-	timestamp := strconv.FormatInt(p.now().Unix(), 10)
+	timestamp := strconv.FormatInt(nowFn().Unix(), 10)
 	signature := signWebhookPayload(p.cfg.secretKey, webhookID, timestamp, body)
 
 	req.Header.Set("Content-Type", "application/json")
@@ -472,13 +558,110 @@ func (p *approvalEventPusher) deliver(evt approvalEventEnvelope) {
 
 	resp, err := p.cfg.httpClient.Do(req)
 	if err != nil {
-		log.Warn().Err(err).Str("event_type", evt.EventType).Str("event_id", evt.EventID).Msg("approval hub event delivery failed")
-		return
+		return 0, false, err
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	_ = resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		log.Warn().Int("status", resp.StatusCode).Str("event_type", evt.EventType).Str("event_id", evt.EventID).Msg("approval hub rejected event")
+	return resp.StatusCode, false, nil
+}
+
+func (p *approvalEventPusher) deliver(evt approvalEventEnvelope) {
+	body, err := json.Marshal(evt)
+	if err != nil {
+		log.Error().Err(err).Str("event_type", evt.EventType).Msg("failed to encode approval hub event")
+		return
+	}
+
+	p.mu.Lock()
+	httpTimeout := p.httpTimeout
+	maxAttempts := p.maxAttempts
+	retryBackoffs := append([]time.Duration(nil), p.retryBackoffs...)
+	nowFn := p.now
+	p.mu.Unlock()
+
+	if httpTimeout <= 0 {
+		httpTimeout = approvalEventHTTPTimeout
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if p.ctx.Err() != nil {
+			return
+		}
+		status, fatal, attemptErr := p.deliverAttempt(evt.EventType, body, httpTimeout, nowFn)
+		if fatal {
+			return
+		}
+		if attemptErr == nil && status >= 200 && status < 300 {
+			log.Info().
+				Str("module", "approval_adapter").
+				Str("event_type", evt.EventType).
+				Str("event_id", evt.EventID).
+				Int("status", status).
+				Int("attempts", attempt).
+				Msg("approval hub event delivered")
+			return
+		}
+
+		// Do not retry non-retryable HTTP status codes (e.g. 400, 401, 403, 404).
+		if attemptErr == nil && !isRetryableApprovalStatus(status) {
+			log.Warn().
+				Str("module", "approval_adapter").
+				Int("status", status).
+				Str("event_type", evt.EventType).
+				Str("event_id", evt.EventID).
+				Int("attempts", attempt).
+				Msg("approval hub rejected event")
+			return
+		}
+
+		// All bounded retry attempts exhausted.
+		if attempt == maxAttempts {
+			if attemptErr != nil {
+				log.Warn().
+					Str("module", "approval_adapter").
+					Err(attemptErr).
+					Str("event_type", evt.EventType).
+					Str("event_id", evt.EventID).
+					Int("attempts", attempt).
+					Msg("approval hub event delivery failed")
+			} else {
+				log.Warn().
+					Str("module", "approval_adapter").
+					Int("status", status).
+					Str("event_type", evt.EventType).
+					Str("event_id", evt.EventID).
+					Int("attempts", attempt).
+					Msg("approval hub rejected event")
+			}
+			return
+		}
+
+		backoff := retryBackoffForAttempt(retryBackoffs, attempt)
+		log.Debug().
+			Str("module", "approval_adapter").
+			Str("event_type", evt.EventType).
+			Str("event_id", evt.EventID).
+			Int("attempt", attempt).
+			Int("max_attempts", maxAttempts).
+			Int("status", status).
+			Err(attemptErr).
+			Dur("backoff", backoff).
+			Msg("retrying approval hub event delivery")
+
+		if !p.waitBackoff(backoff) {
+			log.Warn().
+				Str("module", "approval_adapter").
+				Str("event_type", evt.EventType).
+				Str("event_id", evt.EventID).
+				Int("attempts", attempt).
+				Int("status", status).
+				Err(attemptErr).
+				Msg("approval hub event delivery cancelled during shutdown")
+			return
+		}
 	}
 }
 

@@ -912,3 +912,423 @@ func TestOutboundPusherNonBlockingWhenHubSlowAndNoEventsOnShutdown(t *testing.T)
 		}
 	}
 }
+
+type recordedOutboundAttempt struct {
+	WebhookID        string
+	WebhookTimestamp string
+	WebhookSignature string
+	ServiceHeader    string
+	RawBody          []byte
+	Event            approvalEventEnvelope
+}
+
+func TestOutboundPusherRetryOnTimeout5xxAnd429PreservesEventID(t *testing.T) {
+	if approvalEventHTTPTimeout != 10*time.Second {
+		t.Fatalf("expected default approvalEventHTTPTimeout=10s, got %v", approvalEventHTTPTimeout)
+	}
+	if approvalEventMaxAttempts != 3 {
+		t.Fatalf("expected default approvalEventMaxAttempts=3, got %d", approvalEventMaxAttempts)
+	}
+
+	secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("retry-test-webhook-secret-32byte"))
+	secretKey, err := decodeWebhookSecret(secret)
+	if err != nil {
+		t.Fatalf("decode test secret: %v", err)
+	}
+
+	t.Run("timeout_then_202", func(t *testing.T) {
+		var mu sync.Mutex
+		var attempts []recordedOutboundAttempt
+		delivered := make(chan struct{}, 1)
+
+		var clockMu sync.Mutex
+		baseTime := time.Now().UTC().Truncate(time.Second)
+		tick := int64(0)
+		advancingNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			tVal := baseTime.Add(time.Duration(tick) * time.Second)
+			tick++
+			return tVal
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "read error", http.StatusBadRequest)
+				return
+			}
+			var evt approvalEventEnvelope
+			if err := json.Unmarshal(raw, &evt); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			rec := recordedOutboundAttempt{
+				WebhookID:        r.Header.Get("webhook-id"),
+				WebhookTimestamp: r.Header.Get("webhook-timestamp"),
+				WebhookSignature: r.Header.Get("webhook-signature"),
+				ServiceHeader:    r.Header.Get("x-approval-service"),
+				RawBody:          raw,
+				Event:            evt,
+			}
+			mu.Lock()
+			attempts = append(attempts, rec)
+			attemptNum := len(attempts)
+			mu.Unlock()
+
+			if attemptNum == 1 {
+				// Exceed pusher per-attempt timeout on attempt 1.
+				select {
+				case <-time.After(250 * time.Millisecond):
+				case <-r.Context().Done():
+					return
+				}
+			}
+
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			select {
+			case delivered <- struct{}{}:
+			default:
+			}
+		}))
+		defer srv.Close()
+
+		pusher := newApprovalEventPusher(approvalAdapterConfig{
+			hubBaseURL: srv.URL,
+			eventsURL:  srv.URL + "/v1/events",
+			serviceID:  "neko",
+			secretKey:  secretKey,
+			httpClient: &http.Client{},
+		}, advancingNow)
+		pusher.setDeliveryPolicy(50*time.Millisecond, 3, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}, time.Second)
+		defer pusher.shutdown()
+
+		eventID := randomPrefixedID("evt_")
+		pusher.enqueue(approvalEventEnvelope{
+			EventID:    eventID,
+			EventType:  "request.created",
+			OccurredAt: baseTime.Format(time.RFC3339),
+			Request:    &adapterRequestEventPayload{RequestID: "req_timeout_1"},
+		})
+
+		select {
+		case <-delivered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for retry delivery after timeout")
+		}
+		pusher.shutdown()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(attempts) != 2 {
+			t.Fatalf("expected 2 attempts (timeout + retry), got %d", len(attempts))
+		}
+		if attempts[0].Event.EventID != eventID || attempts[1].Event.EventID != eventID {
+			t.Fatalf("event_id changed across retry: got %q and %q, want %q", attempts[0].Event.EventID, attempts[1].Event.EventID, eventID)
+		}
+		if !bytes.Equal(attempts[0].RawBody, attempts[1].RawBody) {
+			t.Fatalf("raw JSON body changed across retry:\n  attempt 1: %s\n  attempt 2: %s", attempts[0].RawBody, attempts[1].RawBody)
+		}
+		if attempts[0].WebhookID == attempts[1].WebhookID {
+			t.Fatalf("expected fresh webhook-id on retry, both were %q", attempts[0].WebhookID)
+		}
+		if attempts[0].WebhookTimestamp == attempts[1].WebhookTimestamp {
+			t.Fatalf("expected fresh webhook-timestamp on retry, both were %q", attempts[0].WebhookTimestamp)
+		}
+		for i, a := range attempts {
+			tsInt, err := strconv.ParseInt(a.WebhookTimestamp, 10, 64)
+			if err != nil {
+				t.Fatalf("attempt %d invalid timestamp %q: %v", i+1, a.WebhookTimestamp, err)
+			}
+			if err := verifyWebhookRequest(secretKey, time.Unix(tsInt, 0).UTC(), a.WebhookID, a.WebhookTimestamp, a.WebhookSignature, a.RawBody); err != nil {
+				t.Fatalf("attempt %d signature verification failed: %v", i+1, err)
+			}
+		}
+	})
+
+	t.Run("503_then_429_then_202", func(t *testing.T) {
+		var mu sync.Mutex
+		var attempts []recordedOutboundAttempt
+		delivered := make(chan struct{}, 1)
+
+		var clockMu sync.Mutex
+		baseTime := time.Now().UTC().Truncate(time.Second)
+		tick := int64(0)
+		advancingNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			tVal := baseTime.Add(time.Duration(tick) * time.Second)
+			tick++
+			return tVal
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "read error", http.StatusBadRequest)
+				return
+			}
+			var evt approvalEventEnvelope
+			if err := json.Unmarshal(raw, &evt); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			rec := recordedOutboundAttempt{
+				WebhookID:        r.Header.Get("webhook-id"),
+				WebhookTimestamp: r.Header.Get("webhook-timestamp"),
+				WebhookSignature: r.Header.Get("webhook-signature"),
+				ServiceHeader:    r.Header.Get("x-approval-service"),
+				RawBody:          raw,
+				Event:            evt,
+			}
+			mu.Lock()
+			attempts = append(attempts, rec)
+			attemptNum := len(attempts)
+			mu.Unlock()
+
+			switch attemptNum {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 2:
+				w.WriteHeader(http.StatusTooManyRequests)
+			default:
+				w.WriteHeader(http.StatusAccepted)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+				select {
+				case delivered <- struct{}{}:
+				default:
+				}
+			}
+		}))
+		defer srv.Close()
+
+		pusher := newApprovalEventPusher(approvalAdapterConfig{
+			hubBaseURL: srv.URL,
+			eventsURL:  srv.URL + "/v1/events",
+			serviceID:  "neko",
+			secretKey:  secretKey,
+			httpClient: &http.Client{},
+		}, advancingNow)
+		pusher.setDeliveryPolicy(500*time.Millisecond, 3, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}, time.Second)
+		defer pusher.shutdown()
+
+		eventID := randomPrefixedID("evt_")
+		pusher.enqueue(approvalEventEnvelope{
+			EventID:    eventID,
+			EventType:  "request.resolved",
+			OccurredAt: baseTime.Format(time.RFC3339),
+			Request:    &adapterRequestEventPayload{RequestID: "req_503_429", Status: "approved"},
+		})
+
+		select {
+		case <-delivered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delivery on attempt 3")
+		}
+		pusher.shutdown()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(attempts) != 3 {
+			t.Fatalf("expected 3 attempts (503 -> 429 -> 202), got %d", len(attempts))
+		}
+		seenIDs := make(map[string]bool)
+		seenTS := make(map[string]bool)
+		for i, a := range attempts {
+			if a.Event.EventID != eventID {
+				t.Fatalf("attempt %d event_id=%q, want %q", i+1, a.Event.EventID, eventID)
+			}
+			if !bytes.Equal(a.RawBody, attempts[0].RawBody) {
+				t.Fatalf("attempt %d raw body diverged from attempt 1", i+1)
+			}
+			if seenIDs[a.WebhookID] {
+				t.Fatalf("attempt %d reused webhook-id %q", i+1, a.WebhookID)
+			}
+			seenIDs[a.WebhookID] = true
+			if seenTS[a.WebhookTimestamp] {
+				t.Fatalf("attempt %d reused webhook-timestamp %q", i+1, a.WebhookTimestamp)
+			}
+			seenTS[a.WebhookTimestamp] = true
+			tsInt, err := strconv.ParseInt(a.WebhookTimestamp, 10, 64)
+			if err != nil {
+				t.Fatalf("attempt %d invalid timestamp %q: %v", i+1, a.WebhookTimestamp, err)
+			}
+			if err := verifyWebhookRequest(secretKey, time.Unix(tsInt, 0).UTC(), a.WebhookID, a.WebhookTimestamp, a.WebhookSignature, a.RawBody); err != nil {
+				t.Fatalf("attempt %d signature verification failed: %v", i+1, err)
+			}
+		}
+	})
+
+	t.Run("bounded_retries_on_persistent_503", func(t *testing.T) {
+		var mu sync.Mutex
+		count := 0
+		attemptCh := make(chan int, 10)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			mu.Lock()
+			count++
+			n := count
+			mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			attemptCh <- n
+		}))
+		defer srv.Close()
+
+		pusher := newApprovalEventPusher(approvalAdapterConfig{
+			hubBaseURL: srv.URL,
+			eventsURL:  srv.URL + "/v1/events",
+			serviceID:  "neko",
+			secretKey:  secretKey,
+			httpClient: &http.Client{},
+		}, nil)
+		pusher.setDeliveryPolicy(500*time.Millisecond, 3, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}, time.Second)
+		defer pusher.shutdown()
+
+		pusher.enqueue(approvalEventEnvelope{
+			EventID:    randomPrefixedID("evt_"),
+			EventType:  "grant.revoked",
+			OccurredAt: time.Now().UTC().Format(time.RFC3339),
+		})
+
+		for want := 1; want <= 3; want++ {
+			select {
+			case got := <-attemptCh:
+				if got != want {
+					t.Fatalf("unexpected attempt sequence: got %d, want %d", got, want)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("timed out waiting for attempt %d", want)
+			}
+		}
+		select {
+		case extra := <-attemptCh:
+			t.Fatalf("expected retries to stop after 3 attempts, got attempt %d", extra)
+		case <-time.After(60 * time.Millisecond):
+		}
+	})
+}
+
+func TestOutboundPusherDoesNotRetryOnNon429ClientErrors(t *testing.T) {
+	secretKey := []byte("non-retryable-client-error-secret")
+	for _, statusCode := range []int{http.StatusBadRequest, http.StatusUnauthorized} {
+		t.Run(strconv.Itoa(statusCode), func(t *testing.T) {
+			var mu sync.Mutex
+			count := 0
+			attemptCh := make(chan int, 4)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				count++
+				n := count
+				mu.Unlock()
+				w.WriteHeader(statusCode)
+				attemptCh <- n
+			}))
+			defer srv.Close()
+
+			pusher := newApprovalEventPusher(approvalAdapterConfig{
+				hubBaseURL: srv.URL,
+				eventsURL:  srv.URL + "/v1/events",
+				serviceID:  "neko",
+				secretKey:  secretKey,
+				httpClient: &http.Client{},
+			}, nil)
+			pusher.setDeliveryPolicy(500*time.Millisecond, 3, []time.Duration{10 * time.Millisecond, 10 * time.Millisecond}, time.Second)
+			defer pusher.shutdown()
+
+			pusher.enqueue(approvalEventEnvelope{
+				EventID:    randomPrefixedID("evt_"),
+				EventType:  "request.created",
+				OccurredAt: time.Now().UTC().Format(time.RFC3339),
+			})
+
+			select {
+			case <-attemptCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for initial attempt")
+			}
+			select {
+			case extra := <-attemptCh:
+				t.Fatalf("must not retry on HTTP %d, but received attempt %d", statusCode, extra)
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			pusher.shutdown()
+			mu.Lock()
+			got := count
+			mu.Unlock()
+			if got != 1 {
+				t.Fatalf("expected exactly 1 attempt for HTTP %d, got %d", statusCode, got)
+			}
+		})
+	}
+}
+
+func TestOutboundPusherShutdownCancelsRetryBackoffPromptly(t *testing.T) {
+	secretKey := []byte("shutdown-backoff-cancel-secret")
+	var mu sync.Mutex
+	count := 0
+	attempt1Seen := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		count++
+		n := count
+		mu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		if n == 1 {
+			select {
+			case attempt1Seen <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer srv.Close()
+
+	pusher := newApprovalEventPusher(approvalAdapterConfig{
+		hubBaseURL: srv.URL,
+		eventsURL:  srv.URL + "/v1/events",
+		serviceID:  "neko",
+		secretKey:  secretKey,
+		httpClient: &http.Client{},
+	}, nil)
+	// Long retry backoff and standard 2s drain: shutdown must abort backoff immediately.
+	pusher.setDeliveryPolicy(500*time.Millisecond, 3, []time.Duration{5 * time.Second, 5 * time.Second}, 2*time.Second)
+
+	pusher.enqueue(approvalEventEnvelope{
+		EventID:    randomPrefixedID("evt_"),
+		EventType:  "request.created",
+		OccurredAt: time.Now().UTC().Format(time.RFC3339),
+	})
+
+	select {
+	case <-attempt1Seen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for attempt 1")
+	}
+	// Allow pusher goroutine to receive 503 response and enter retry backoff sleep.
+	time.Sleep(25 * time.Millisecond)
+
+	start := time.Now()
+	pusher.shutdown()
+	elapsed := time.Since(start)
+
+	if elapsed > 400*time.Millisecond {
+		t.Fatalf("shutdown did not cancel retry backoff promptly (took %v)", elapsed)
+	}
+	select {
+	case <-pusher.done:
+	default:
+		t.Fatal("pusher goroutine did not exit after shutdown")
+	}
+	mu.Lock()
+	got := count
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("expected only 1 attempt before shutdown cancelled backoff, got %d", got)
+	}
+}
