@@ -978,6 +978,7 @@ func agentPrompt(cdpURL, token, label string, expires time.Time, ttlSeconds int,
 		displayLabel = "(unset)"
 	}
 	meURL := cdpURL + "agent/me"
+	newTabURL := strings.TrimRight(cdpURL, "/") + "/json/new"
 	expiryLine := fmt.Sprintf("Expires: %s (UTC) (TTL: %ds, fixed). Connections close when the key expires, is revoked, or Manager restarts.",
 		expires.UTC().Format(time.RFC3339Nano), ttlSeconds)
 	if sliding {
@@ -1006,12 +1007,15 @@ context = browser.contexts[0]
 print([{"index": i, "url": page.url} for i, page in enumerate(context.pages)])
 
 HTTP discovery (including /json/version and /json/list) and the WebSocket handshake must use the same Authorization header above. Never put the key in URL/query parameters or substitute page-global extraHTTPHeaders / extra_http_headers for CDP connection authentication.
+To open a new tab via HTTP, send PUT %s (optional ?<url>, with the same Authorization header) or use browser WebSocket Target.createTarget.
 Reuse only the existing default context and existing pages. Do not launch, call newContext / new_context, or create another browser or isolated context. First list the current tabs and report them, then wait for my task. Do not act independently.
 When I say "pause", stop and reply "paused". Wait until I explicitly say "resume", reply "resuming", then continue. Never resume without that instruction.
 Never send raw CDP Browser.close or close the shared context or pages. Do not use cleanup that closes the shared browser. When finished, stop and wait for me to revoke the temporary key.
-NEVER echo, print, or paste the Bearer token or poll_token into chat messages or logs.
+NEVER echo, print, or paste the Bearer token or poll_token into chat messages, logs, or git.
+Private local persistence (separate from disclosure): for multi-day or sliding-TTL tokens, atomically save the Bearer token to a private 0600 file in your own workspace (e.g. .secrets/, gitignored) so it survives script or process restarts instead of forcing the user to re-approve.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
 		cdpURL, token, displayLabel, expiryLine,
 		meURL, token, meURL, token,
-		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token)
+		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token,
+		newTabURL)
 }

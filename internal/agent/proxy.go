@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
+)
+
+const (
+	maxDiscoveryBodyBytes = 16 << 20
+	maxPlainTextBodyBytes = 64 << 10
 )
 
 var containerID = regexp.MustCompile(`^[0-9a-f]{12}$`)
@@ -87,12 +93,18 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "managed room has an invalid container ID", http.StatusBadGateway)
 		return
 	}
-	if r.Method != http.MethodGet {
+	upstreamPath := "/" + chi.URLParam(r, "*")
+	if upstreamPath == "/json/new" {
+		if r.Method != http.MethodGet && r.Method != http.MethodPut {
+			w.Header().Set("Allow", "GET, PUT")
+			http.Error(w, "CDP /json/new requires GET or PUT", http.StatusMethodNotAllowed)
+			return
+		}
+	} else if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		http.Error(w, "CDP discovery and WebSocket connections require GET", http.StatusMethodNotAllowed)
 		return
 	}
-	upstreamPath := "/" + chi.URLParam(r, "*")
 	upstream := &url.URL{
 		Scheme: "http", Host: entry.ID + ":9223",
 		Path: upstreamPath, RawQuery: r.URL.RawQuery,
@@ -123,8 +135,63 @@ func isDevToolsPath(path string) bool {
 	return false
 }
 
+func isJSONDiscoveryPath(path string) bool {
+	switch path {
+	case "/json", "/json/", "/json/list", "/json/version", "/json/protocol", "/json/new":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeHTML(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if trimmed[0] == '<' {
+		return true
+	}
+	lower := bytes.ToLower(trimmed)
+	for _, marker := range [][]byte{
+		[]byte("<!doctype"),
+		[]byte("<html"),
+		[]byte("<head"),
+		[]byte("<body"),
+		[]byte("<script"),
+		[]byte("<form"),
+	} {
+		if bytes.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func decodeSingleJSON(data []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return nil, errors.New("trailing data after JSON value")
+	}
+	return value, nil
+}
+
+func writePlainText(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
 func (m *Manager) proxyDiscovery(w http.ResponseWriter, r *http.Request, upstream, public *url.URL) {
-	request, err := http.NewRequestWithContext(r.Context(), http.MethodGet, upstream.String(), nil)
+	request, err := http.NewRequestWithContext(r.Context(), r.Method, upstream.String(), nil)
 	if err != nil {
 		http.Error(w, "unable to build Chromium CDP request", http.StatusBadGateway)
 		return
@@ -132,7 +199,7 @@ func (m *Manager) proxyDiscovery(w http.ResponseWriter, r *http.Request, upstrea
 	// Start from fresh headers: neither the temporary key nor native admin,
 	// Neko, proxy or cookie credentials ever reach Chromium.
 	request.Host = "127.0.0.1:9222"
-	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Accept", "application/json, text/plain;q=0.9")
 	client := &http.Client{
 		Transport: m.transport,
 		Timeout:   15 * time.Second,
@@ -146,53 +213,107 @@ func (m *Manager) proxyDiscovery(w http.ResponseWriter, r *http.Request, upstrea
 		return
 	}
 	defer response.Body.Close()
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		http.Error(w, fmt.Sprintf("Chromium CDP returned HTTP %d", response.StatusCode), http.StatusBadGateway)
+
+	if response.StatusCode >= 200 && response.StatusCode < 300 {
+		body, err := io.ReadAll(io.LimitReader(response.Body, maxDiscoveryBodyBytes+1))
+		if err != nil || len(body) > maxDiscoveryBodyBytes {
+			http.Error(w, "Chromium CDP returned an unreadable response", http.StatusBadGateway)
+			return
+		}
+		if isJSONDiscoveryPath(upstream.Path) {
+			// JSON discovery endpoints must return valid JSON, never a login page, redirect, or HTML.
+			discovery, err := decodeSingleJSON(body)
+			if err != nil {
+				http.Error(w, "Chromium CDP returned invalid discovery JSON", http.StatusBadGateway)
+				return
+			}
+			if err := rewriteDebuggerURLs(discovery, public); err != nil {
+				http.Error(w, "Chromium CDP returned an invalid debugger URL", http.StatusBadGateway)
+				return
+			}
+			writeJSON(w, response.StatusCode, discovery)
+			return
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+			if discovery, err := decodeSingleJSON(body); err == nil {
+				if err := rewriteDebuggerURLs(discovery, public); err != nil {
+					http.Error(w, "Chromium CDP returned an invalid debugger URL", http.StatusBadGateway)
+					return
+				}
+				writeJSON(w, response.StatusCode, discovery)
+				return
+			}
+		}
+		if len(body) > maxPlainTextBodyBytes || looksLikeHTML(body) {
+			http.Error(w, "Chromium CDP returned an invalid response", http.StatusBadGateway)
+			return
+		}
+		writePlainText(w, response.StatusCode, body)
 		return
 	}
-	// Discovery must be JSON, not a login page, redirect, or internal HTML.
-	decoder := json.NewDecoder(io.LimitReader(response.Body, 16<<20))
-	decoder.UseNumber()
-	var discovery any
-	if err := decoder.Decode(&discovery); err != nil {
-		http.Error(w, "Chromium CDP returned invalid discovery JSON", http.StatusBadGateway)
-		return
+
+	// Forward genuine Chromium CDP 4xx errors (e.g. 405 on GET /json/new, 404
+	// on unknown target ID) when the body is safe plain text or JSON; convert
+	// auth/redirect/HTML responses (never Chromium CDP) and 5xx into 502.
+	if response.StatusCode >= 400 && response.StatusCode < 500 &&
+		response.StatusCode != http.StatusUnauthorized &&
+		response.StatusCode != http.StatusForbidden &&
+		response.StatusCode != http.StatusProxyAuthRequired &&
+		response.Header.Get("Location") == "" {
+		body, err := io.ReadAll(io.LimitReader(response.Body, maxPlainTextBodyBytes+1))
+		if err == nil && len(body) <= maxPlainTextBodyBytes && !looksLikeHTML(body) {
+			if response.StatusCode == http.StatusMethodNotAllowed {
+				if allow := strings.TrimSpace(response.Header.Get("Allow")); allow != "" {
+					w.Header().Set("Allow", allow)
+				} else if upstream.Path == "/json/new" {
+					w.Header().Set("Allow", http.MethodPut)
+				}
+			}
+			trimmed := bytes.TrimSpace(body)
+			if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
+				if parsed, err := decodeSingleJSON(body); err == nil {
+					writeJSON(w, response.StatusCode, parsed)
+					return
+				}
+			}
+			writePlainText(w, response.StatusCode, body)
+			return
+		}
 	}
-	var extra any
-	if err := decoder.Decode(&extra); err != io.EOF {
-		http.Error(w, "Chromium CDP returned invalid discovery JSON", http.StatusBadGateway)
-		return
-	}
-	if err := rewriteDebuggerURLs(discovery, public); err != nil {
-		http.Error(w, "Chromium CDP returned an invalid debugger URL", http.StatusBadGateway)
-		return
-	}
-	writeJSON(w, response.StatusCode, discovery)
+
+	http.Error(w, fmt.Sprintf("Chromium CDP returned HTTP %d", response.StatusCode), http.StatusBadGateway)
 }
 
 func rewriteDebuggerURLs(value any, public *url.URL) error {
 	switch v := value.(type) {
 	case map[string]any:
 		for key, item := range v {
-			if key == "webSocketDebuggerUrl" {
+			switch key {
+			case "webSocketDebuggerUrl":
 				raw, ok := item.(string)
 				if !ok {
 					return errors.New("debugger URL is not a string")
 				}
-				upstream, err := url.Parse(raw)
-				if err != nil || !isDevToolsPath(upstream.Path) {
-					return errors.New("unsupported debugger path")
+				external, err := rewriteWebSocketDebuggerURL(raw, public)
+				if err != nil {
+					return err
 				}
-				external := *public
-				external.Scheme = "ws"
-				if public.Scheme == "https" {
-					external.Scheme = "wss"
+				v[key] = external
+			case "devtoolsFrontendUrl":
+				raw, ok := item.(string)
+				if !ok {
+					return errors.New("devtoolsFrontendUrl is not a string")
 				}
-				external.Path += strings.TrimPrefix(upstream.Path, "/")
-				external.RawQuery = upstream.RawQuery
-				v[key] = external.String()
-			} else if err := rewriteDebuggerURLs(item, public); err != nil {
-				return err
+				rewritten, err := rewriteDevToolsFrontendURL(raw, public)
+				if err != nil {
+					return err
+				}
+				v[key] = rewritten
+			default:
+				if err := rewriteDebuggerURLs(item, public); err != nil {
+					return err
+				}
 			}
 		}
 	case []any:
@@ -203,6 +324,69 @@ func rewriteDebuggerURLs(value any, public *url.URL) error {
 		}
 	}
 	return nil
+}
+
+func rewriteWebSocketDebuggerURL(raw string, public *url.URL) (string, error) {
+	upstream, err := url.Parse(raw)
+	if err != nil || !isDevToolsPath(upstream.Path) {
+		return "", errors.New("unsupported debugger path")
+	}
+	external := *public
+	external.Scheme = "ws"
+	if public.Scheme == "https" {
+		external.Scheme = "wss"
+	}
+	external.Path += strings.TrimPrefix(upstream.Path, "/")
+	external.RawQuery = upstream.RawQuery
+	return external.String(), nil
+}
+
+func rewriteDevToolsFrontendURL(raw string, public *url.URL) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("invalid devtoolsFrontendUrl")
+	}
+	if parsed.RawQuery == "" {
+		return raw, nil
+	}
+	parts := strings.Split(parsed.RawQuery, "&")
+	changed := false
+	for i, part := range parts {
+		k, val, hasEq := strings.Cut(part, "=")
+		if !hasEq || (k != "ws" && k != "wss") {
+			continue
+		}
+		unescaped, err := url.QueryUnescape(val)
+		if err != nil {
+			return "", errors.New("invalid devtoolsFrontendUrl ws parameter")
+		}
+		targetRaw := unescaped
+		if !strings.Contains(targetRaw, "://") {
+			targetRaw = "ws://" + targetRaw
+		}
+		upstream, err := url.Parse(targetRaw)
+		if err != nil || !isDevToolsPath(upstream.Path) {
+			return "", errors.New("unsupported devtoolsFrontendUrl debugger path")
+		}
+		extKey := "ws"
+		if public.Scheme == "https" {
+			extKey = "wss"
+		}
+		extTarget := public.Host + public.Path + strings.TrimPrefix(upstream.Path, "/")
+		if upstream.RawQuery != "" {
+			extTarget += "?" + upstream.RawQuery
+		}
+		parts[i] = extKey + "=" + extTarget
+		changed = true
+	}
+	if !changed {
+		return raw, nil
+	}
+	parsed.RawQuery = strings.Join(parts, "&")
+	return parsed.String(), nil
 }
 
 func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record *keyRecord, session *session, upstreamURL *url.URL, identity AgentIdentity) {

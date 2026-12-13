@@ -808,14 +808,14 @@ func requestPollingInstructions(roomName, label, userCode, approvalURL, pollURL,
    Verification code: %s
    Approval link: %s
    Tell the user to open the link (or open the room's Agent button in Neko Manager) and approve code %s.
-   NEVER share poll_token, Authorization headers, or any received bearer token in chat or logs.
+   NEVER share poll_token, Authorization headers, or any received bearer token in chat, logs, or git.
 2. Poll GET %s every %d seconds with header:
    Authorization: Bearer %s
 3. Keep polling while status is "pending". Stop on "approved" (HTTP 200), "denied" (HTTP 200), or HTTP 410 (expired/consumed/cancelled).
 4. To edit this pending request in place (without creating a duplicate request), send PATCH %s with Authorization: Bearer %s and JSON containing any of "label", "ttl_seconds", or "sliding".
 5. To withdraw this pending request, send DELETE %s with Authorization: Bearer %s.
 6. Every API response returns your current identity in agent_identity and X-Neko-Agent-* headers.
-7. When "approved", save the one-time response locally (it cannot be retrieved a second time) and follow the returned CDP instructions.`,
+7. When "approved", capture the one-time response (it cannot be retrieved a second time). Separate disclosure from private local persistence: never disclose the bearer token in chat, logs, or git, but for multi-day or sliding-TTL tokens atomically save it to a private 0600 file in your own workspace (e.g. .secrets/, gitignored) so it survives script or process restarts instead of forcing the user to re-approve, then follow the returned CDP instructions.`,
 		roomName, displayLabel, userCode, approvalURL, userCode,
 		pollURL, pollIntervalSeconds, pollToken,
 		pollURL, pollToken,
