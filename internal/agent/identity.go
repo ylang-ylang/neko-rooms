@@ -14,6 +14,13 @@ const (
 	HeaderAgentEditURL      = "X-Neko-Agent-Edit-Url"
 	HeaderAgentNotice       = "X-Neko-Agent-Notice"
 
+	HeaderUnifiedAgentIdentityKind = "X-Agent-Identity-Kind"
+	HeaderUnifiedAgentID           = "X-Agent-Id"
+	HeaderUnifiedAgentScope        = "X-Agent-Scope"
+	HeaderUnifiedAgentLabel        = "X-Agent-Label"
+	HeaderUnifiedAgentEditURL      = "X-Agent-Edit-Url"
+	HeaderUnifiedAgentNotice       = "X-Agent-Notice"
+
 	hexUpper = "0123456789ABCDEF"
 )
 
@@ -90,16 +97,30 @@ func encodeHeaderURL(s string) string {
 }
 
 func setAgentIdentityHeaders(h http.Header, id AgentIdentity) {
-	h.Set(HeaderAgentIdentityKind, encodeHeaderValue(id.Kind))
-	h.Set(HeaderAgentID, encodeHeaderValue(id.ID))
-	h.Set(HeaderAgentRoom, encodeHeaderValue(id.RoomName))
-	h.Set(HeaderAgentLabel, encodeHeaderValue(id.Label))
+	kind := encodeHeaderValue(id.Kind)
+	keyOrReqID := encodeHeaderValue(id.ID)
+	roomScope := encodeHeaderValue(id.RoomName)
+	label := encodeHeaderValue(id.Label)
+	notice := encodeHeaderValue(id.Notice)
+
+	h.Set(HeaderAgentIdentityKind, kind)
+	h.Set(HeaderAgentID, keyOrReqID)
+	h.Set(HeaderAgentRoom, roomScope)
+	h.Set(HeaderAgentLabel, label)
+	h.Set(HeaderUnifiedAgentIdentityKind, kind)
+	h.Set(HeaderUnifiedAgentID, keyOrReqID)
+	h.Set(HeaderUnifiedAgentScope, roomScope)
+	h.Set(HeaderUnifiedAgentLabel, label)
 	if id.EditURL != "" {
-		h.Set(HeaderAgentEditURL, encodeHeaderURL(id.EditURL))
+		editURL := encodeHeaderURL(id.EditURL)
+		h.Set(HeaderAgentEditURL, editURL)
+		h.Set(HeaderUnifiedAgentEditURL, editURL)
 	} else {
 		h.Del(HeaderAgentEditURL)
+		h.Del(HeaderUnifiedAgentEditURL)
 	}
-	h.Set(HeaderAgentNotice, encodeHeaderValue(id.Notice))
+	h.Set(HeaderAgentNotice, notice)
+	h.Set(HeaderUnifiedAgentNotice, notice)
 }
 
 func (m *Manager) roomBaseString(r *http.Request, room string) string {

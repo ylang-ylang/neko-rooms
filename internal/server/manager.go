@@ -94,6 +94,12 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 			AllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 			AllowedHeaders: []string{"Accept", "Authorization", "Content-Type", "X-CSRF-Token"},
 			ExposedHeaders: []string{
+				"X-Agent-Identity-Kind",
+				"X-Agent-Id",
+				"X-Agent-Scope",
+				"X-Agent-Label",
+				"X-Agent-Edit-Url",
+				"X-Agent-Notice",
 				"X-Neko-Agent-Identity-Kind",
 				"X-Neko-Agent-Id",
 				"X-Neko-Agent-Room",

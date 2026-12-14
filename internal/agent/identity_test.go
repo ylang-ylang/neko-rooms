@@ -17,34 +17,55 @@ import (
 
 func assertIdentityHeaders(t *testing.T, h http.Header, wantKind, wantID, wantRoom, wantLabel, wantEditURL string) {
 	t.Helper()
-	if got := h.Get(HeaderAgentIdentityKind); got != wantKind {
-		t.Fatalf("%s = %q, want %q", HeaderAgentIdentityKind, got, wantKind)
-	}
-	if got := h.Get(HeaderAgentID); got != wantID {
-		t.Fatalf("%s = %q, want %q", HeaderAgentID, got, wantID)
-	}
-	if got := h.Get(HeaderAgentRoom); got != wantRoom {
-		t.Fatalf("%s = %q, want %q", HeaderAgentRoom, got, wantRoom)
-	}
-	rawLabel := h.Get(HeaderAgentLabel)
-	for i := 0; i < len(rawLabel); i++ {
-		if rawLabel[i] < 0x20 || rawLabel[i] > 0x7E {
-			t.Fatalf("%s contains non-ASCII or control byte 0x%02x: %q", HeaderAgentLabel, rawLabel[i], rawLabel)
+	for _, hdr := range []string{HeaderAgentIdentityKind, HeaderUnifiedAgentIdentityKind} {
+		if got := h.Get(hdr); got != wantKind {
+			t.Fatalf("%s = %q, want %q", hdr, got, wantKind)
 		}
 	}
-	decoded, err := url.PathUnescape(rawLabel)
+	for _, hdr := range []string{HeaderAgentID, HeaderUnifiedAgentID} {
+		if got := h.Get(hdr); got != wantID {
+			t.Fatalf("%s = %q, want %q", hdr, got, wantID)
+		}
+	}
+	for _, hdr := range []string{HeaderAgentRoom, HeaderUnifiedAgentScope} {
+		if got := h.Get(hdr); got != wantRoom {
+			t.Fatalf("%s = %q, want %q", hdr, got, wantRoom)
+		}
+	}
+	rawLegacyLabel := h.Get(HeaderAgentLabel)
+	rawUnifiedLabel := h.Get(HeaderUnifiedAgentLabel)
+	if rawLegacyLabel != rawUnifiedLabel {
+		t.Fatalf("%s = %q != %s = %q", HeaderAgentLabel, rawLegacyLabel, HeaderUnifiedAgentLabel, rawUnifiedLabel)
+	}
+	for i := 0; i < len(rawLegacyLabel); i++ {
+		if rawLegacyLabel[i] < 0x20 || rawLegacyLabel[i] > 0x7E {
+			t.Fatalf("%s contains non-ASCII or control byte 0x%02x: %q", HeaderAgentLabel, rawLegacyLabel[i], rawLegacyLabel)
+		}
+	}
+	decoded, err := url.PathUnescape(rawLegacyLabel)
 	if err != nil {
-		t.Fatalf("unable to unescape %s=%q: %v", HeaderAgentLabel, rawLabel, err)
+		t.Fatalf("unable to unescape %s=%q: %v", HeaderAgentLabel, rawLegacyLabel, err)
 	}
 	if decoded != wantLabel {
-		t.Fatalf("decoded %s = %q (raw %q), want %q", HeaderAgentLabel, decoded, rawLabel, wantLabel)
+		t.Fatalf("decoded %s = %q (raw %q), want %q", HeaderAgentLabel, decoded, rawLegacyLabel, wantLabel)
 	}
-	if got := h.Get(HeaderAgentEditURL); got != wantEditURL {
-		t.Fatalf("%s = %q, want %q", HeaderAgentEditURL, got, wantEditURL)
+	for _, hdr := range []string{HeaderAgentEditURL, HeaderUnifiedAgentEditURL} {
+		vals, present := h[http.CanonicalHeaderKey(hdr)]
+		if wantEditURL == "" {
+			if present || len(vals) > 0 {
+				t.Fatalf("%s should be omitted when empty, got %v", hdr, vals)
+			}
+		} else if got := h.Get(hdr); got != wantEditURL {
+			t.Fatalf("%s = %q, want %q", hdr, got, wantEditURL)
+		}
 	}
 	notice := h.Get(HeaderAgentNotice)
+	unifiedNotice := h.Get(HeaderUnifiedAgentNotice)
 	if notice == "" {
 		t.Fatalf("missing %s header", HeaderAgentNotice)
+	}
+	if notice != unifiedNotice {
+		t.Fatalf("%s = %q != %s = %q", HeaderAgentNotice, notice, HeaderUnifiedAgentNotice, unifiedNotice)
 	}
 	for i := 0; i < len(notice); i++ {
 		if notice[i] < 0x20 || notice[i] > 0x7E {
@@ -145,7 +166,7 @@ func TestPendingRequestEditWithdrawAndIdentityResponses(t *testing.T) {
 		t.Fatalf("unexpected create identity response: %+v", created)
 	}
 	assertIdentityHeaders(t, createRes.Header, "pending_request", created.RequestID, "stable", "Neko-bot: initial task", wantReqURL)
-	for _, needle := range []string{"PATCH " + wantReqURL, "DELETE " + wantReqURL, "agent_identity", "X-Neko-Agent-*"} {
+	for _, needle := range []string{"PATCH " + wantReqURL, "DELETE " + wantReqURL, "agent_identity", "X-Agent-*", "X-Neko-Agent-*"} {
 		if !strings.Contains(created.Instructions, needle) {
 			t.Errorf("request instructions missing %q:\n%s", needle, created.Instructions)
 		}
@@ -307,7 +328,7 @@ func TestPendingRequestEditWithdrawAndIdentityResponses(t *testing.T) {
 		t.Fatalf("unexpected approved pickup identity: %s", pickupData)
 	}
 	assertIdentityHeaders(t, pickupRes.Header, "active_key", approvedKey.KeyID, "stable", "小助手: 检查登录", wantMeURL)
-	for _, needle := range []string{"GET " + wantMeURL, "PATCH " + wantMeURL, "Current identity label: 小助手: 检查登录", "agent_identity", "X-Neko-Agent-*"} {
+	for _, needle := range []string{"GET " + wantMeURL, "PATCH " + wantMeURL, "Current identity label: 小助手: 检查登录", "agent_identity", "X-Agent-*", "X-Neko-Agent-*"} {
 		if !strings.Contains(pickup.Instructions, needle) {
 			t.Errorf("approved instructions missing %q:\n%s", needle, pickup.Instructions)
 		}

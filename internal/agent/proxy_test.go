@@ -277,14 +277,32 @@ func TestRewriteDevToolsFrontendURL(t *testing.T) {
 func TestInstructionsIncludePrivate0600PersistenceAndPutJsonNewGuidance(t *testing.T) {
 	h := newHarness(t, nil)
 
+	promptBody := h.request(t, http.MethodGet, "/manage/api/agent/rooms/stable/prompt", "", "", http.StatusOK)
+	var promptResp struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal(promptBody, &promptResp); err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{
+		"chat messages, logs, public docs, or git",
+		"private 0600 file",
+		"reuse across restarts",
+	} {
+		if !strings.Contains(promptResp.Prompt, needle) {
+			t.Errorf("shortDevicePrompt missing %q:\n%s", needle, promptResp.Prompt)
+		}
+	}
+
 	created := h.createApproval(t, "stable", `{"label":"tinker: persist-check","ttl_seconds":604800,"sliding":true}`)
 	for _, needle := range []string{
 		"NEVER share poll_token",
-		"chat, logs, or git",
+		"chat messages, logs, public docs, or git",
 		"0600",
 		".secrets/",
 		"gitignored",
 		"multi-day or sliding-TTL",
+		"reuse across",
 	} {
 		if !strings.Contains(created.Instructions, needle) {
 			t.Errorf("requestPollingInstructions missing %q:\n%s", needle, created.Instructions)
@@ -305,11 +323,12 @@ func TestInstructionsIncludePrivate0600PersistenceAndPutJsonNewGuidance(t *testi
 		"PUT " + wantNewTab,
 		"Target.createTarget",
 		"NEVER echo, print, or paste",
-		"chat messages, logs, or git",
+		"chat messages, logs, public docs, or git",
 		"0600",
 		".secrets/",
 		"gitignored",
 		"multi-day or sliding-TTL",
+		"reuse across",
 	} {
 		if !strings.Contains(pickup.Instructions, needle) {
 			t.Errorf("agentPrompt missing %q:\n%s", needle, pickup.Instructions)

@@ -45,6 +45,27 @@ func TestApprovalHubConfigFromEnvironmentAndFlags(t *testing.T) {
 		}
 	})
 
+	t.Run("primary SEALAUTH env vars", func(t *testing.T) {
+		viper.Reset()
+		t.Cleanup(viper.Reset)
+		t.Setenv("SEALAUTH_URL", "https://sealauth.example.test")
+		t.Setenv("SEALAUTH_SERVICE_ID", "neko-sealauth")
+		t.Setenv("SEALAUTH_SECRET", "whsec_c2VhbGF1dGg=")
+		viper.SetEnvPrefix("NEKO_ROOMS")
+		viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
+		viper.AutomaticEnv()
+		cfg := &Server{}
+		if err := cfg.Init(&cobra.Command{}); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Set()
+		if cfg.ApprovalHub.URL != "https://sealauth.example.test" ||
+			cfg.ApprovalHub.ServiceID != "neko-sealauth" ||
+			cfg.ApprovalHub.Secret != "whsec_c2VhbGF1dGg=" {
+			t.Fatalf("unexpected SEALAUTH config: %+v", cfg.ApprovalHub)
+		}
+	})
+
 	t.Run("standard unprefixed env vars", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(viper.Reset)
@@ -87,13 +108,13 @@ func TestApprovalHubConfigFromEnvironmentAndFlags(t *testing.T) {
 		}
 	})
 
-	t.Run("unprefixed takes precedence over prefixed and flag overrides both", func(t *testing.T) {
+	t.Run("precedence: flag > SEALAUTH_* > APPROVAL_HUB_* > NEKO_ROOMS_APPROVAL_HUB_* > config file", func(t *testing.T) {
 		viper.Reset()
 		t.Cleanup(viper.Reset)
-		t.Setenv("APPROVAL_HUB_URL", "https://standard.example.test")
-		t.Setenv("NEKO_ROOMS_APPROVAL_HUB_URL", "https://prefixed.example.test")
-		t.Setenv("APPROVAL_HUB_SECRET", "standard-secret")
-		t.Setenv("NEKO_ROOMS_APPROVAL_HUB_SECRET", "prefixed-secret")
+		viper.SetConfigType("yaml")
+		if err := viper.ReadConfig(strings.NewReader("approval:\n  hub:\n    url: https://file.example.test\n    service_id: neko-file\n    secret: file-secret\n")); err != nil {
+			t.Fatal(err)
+		}
 		viper.SetEnvPrefix("NEKO_ROOMS")
 		viper.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 		viper.AutomaticEnv()
@@ -102,16 +123,53 @@ func TestApprovalHubConfigFromEnvironmentAndFlags(t *testing.T) {
 		if err := cfg.Init(cmd); err != nil {
 			t.Fatal(err)
 		}
+
+		// Config file alone
 		cfg.Set()
-		if cfg.ApprovalHub.URL != "https://standard.example.test" || cfg.ApprovalHub.Secret != "standard-secret" {
-			t.Fatalf("expected standard env vars to take precedence, got %+v", cfg.ApprovalHub)
+		if cfg.ApprovalHub.URL != "https://file.example.test" || cfg.ApprovalHub.ServiceID != "neko-file" || cfg.ApprovalHub.Secret != "file-secret" {
+			t.Fatalf("expected config file values, got %+v", cfg.ApprovalHub)
 		}
+
+		// NEKO_ROOMS_APPROVAL_HUB_* overrides config file
+		t.Setenv("NEKO_ROOMS_APPROVAL_HUB_URL", "https://prefixed.example.test")
+		t.Setenv("NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID", "neko-prefixed")
+		t.Setenv("NEKO_ROOMS_APPROVAL_HUB_SECRET", "prefixed-secret")
+		cfg.Set()
+		if cfg.ApprovalHub.URL != "https://prefixed.example.test" || cfg.ApprovalHub.ServiceID != "neko-prefixed" || cfg.ApprovalHub.Secret != "prefixed-secret" {
+			t.Fatalf("expected NEKO_ROOMS_APPROVAL_HUB_* to override config file, got %+v", cfg.ApprovalHub)
+		}
+
+		// APPROVAL_HUB_* overrides NEKO_ROOMS_APPROVAL_HUB_*
+		t.Setenv("APPROVAL_HUB_URL", "https://standard.example.test")
+		t.Setenv("APPROVAL_HUB_SERVICE_ID", "neko-standard")
+		t.Setenv("APPROVAL_HUB_SECRET", "standard-secret")
+		cfg.Set()
+		if cfg.ApprovalHub.URL != "https://standard.example.test" || cfg.ApprovalHub.ServiceID != "neko-standard" || cfg.ApprovalHub.Secret != "standard-secret" {
+			t.Fatalf("expected APPROVAL_HUB_* to override NEKO_ROOMS_APPROVAL_HUB_*, got %+v", cfg.ApprovalHub)
+		}
+
+		// SEALAUTH_* overrides APPROVAL_HUB_* and NEKO_ROOMS_APPROVAL_HUB_*
+		t.Setenv("SEALAUTH_URL", "https://sealauth.example.test")
+		t.Setenv("SEALAUTH_SERVICE_ID", "neko-sealauth")
+		t.Setenv("SEALAUTH_SECRET", "sealauth-secret")
+		cfg.Set()
+		if cfg.ApprovalHub.URL != "https://sealauth.example.test" || cfg.ApprovalHub.ServiceID != "neko-sealauth" || cfg.ApprovalHub.Secret != "sealauth-secret" {
+			t.Fatalf("expected SEALAUTH_* to override APPROVAL_HUB_*, got %+v", cfg.ApprovalHub)
+		}
+
+		// CLI flag overrides SEALAUTH_* and all env vars
 		if err := cmd.PersistentFlags().Set("approval.hub.url", "https://flag.example.test"); err != nil {
 			t.Fatal(err)
 		}
+		if err := cmd.PersistentFlags().Set("approval.hub.service_id", "neko-flag"); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.PersistentFlags().Set("approval.hub.secret", "flag-secret"); err != nil {
+			t.Fatal(err)
+		}
 		cfg.Set()
-		if cfg.ApprovalHub.URL != "https://flag.example.test" {
-			t.Fatalf("expected CLI flag to override env var, got %q", cfg.ApprovalHub.URL)
+		if cfg.ApprovalHub.URL != "https://flag.example.test" || cfg.ApprovalHub.ServiceID != "neko-flag" || cfg.ApprovalHub.Secret != "flag-secret" {
+			t.Fatalf("expected CLI flags to override SEALAUTH_*, got %+v", cfg.ApprovalHub)
 		}
 	})
 }

@@ -1041,7 +1041,7 @@ Current identity label: %s
 Identity inspection & update:
 - Inspect your active key identity: GET %s (Authorization: Bearer %s).
 - Update your label whenever your identity does not match or your task purpose changes: PATCH %s with Authorization: Bearer %s and JSON {"label":"<agent-name>: <brief-task>"} (only label can be edited; TTL/sliding are owner-controlled).
-- Every API and CDP response returns your current identity via agent_identity JSON and/or X-Neko-Agent-* HTTP headers.
+- Every API and CDP response returns your current identity via agent_identity JSON and/or X-Agent-* (and legacy X-Neko-Agent-*) HTTP headers.
 
 Node.js (Playwright):
 const browser = await chromium.connectOverCDP(%q, { headers: { Authorization: %q } });
@@ -1058,8 +1058,8 @@ To open a new tab via HTTP, send PUT %s (optional ?<url>, with the same Authoriz
 Reuse only the existing default context and existing pages. Do not launch, call newContext / new_context, or create another browser or isolated context. First list the current tabs and report them, then wait for my task. Do not act independently.
 When I say "pause", stop and reply "paused". Wait until I explicitly say "resume", reply "resuming", then continue. Never resume without that instruction.
 Never send raw CDP Browser.close or close the shared context or pages. Do not use cleanup that closes the shared browser. When finished, stop and wait for me to revoke the temporary key.
-NEVER echo, print, or paste the Bearer token or poll_token into chat messages, logs, or git.
-Private local persistence (separate from disclosure): for multi-day or sliding-TTL tokens, atomically save the Bearer token to a private 0600 file in your own workspace (e.g. .secrets/, gitignored) so it survives script or process restarts instead of forcing the user to re-approve.
+NEVER echo, print, or paste the Bearer token or poll_token into chat messages, logs, public docs, or git.
+Private local persistence (separate from disclosure): long-lived / multi-day or sliding-TTL tokens may be atomically saved to your own private 0600 file in your workspace (e.g. .secrets/, gitignored) for reuse across script or process restarts instead of forcing the user to re-approve.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
 		cdpURL, token, displayLabel, expiryLine,
 		meURL, token, meURL, token,

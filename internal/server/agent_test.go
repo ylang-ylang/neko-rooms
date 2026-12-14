@@ -293,6 +293,12 @@ func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
 	}
 	expose := created.Header().Get("Access-Control-Expose-Headers")
 	for _, hdr := range []string{
+		"X-Agent-Identity-Kind",
+		"X-Agent-Id",
+		"X-Agent-Scope",
+		"X-Agent-Label",
+		"X-Agent-Edit-Url",
+		"X-Agent-Notice",
 		"X-Neko-Agent-Identity-Kind",
 		"X-Neko-Agent-Id",
 		"X-Neko-Agent-Room",
@@ -304,6 +310,9 @@ func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
 			t.Fatalf("CORS Access-Control-Expose-Headers missing %q: %q", hdr, expose)
 		}
 	}
+	if created.Header().Get("X-Agent-Scope") != "stable" || created.Header().Get("X-Neko-Agent-Room") != "stable" {
+		t.Fatalf("POST request missing scope/room headers: X-Agent-Scope=%q X-Neko-Agent-Room=%q", created.Header().Get("X-Agent-Scope"), created.Header().Get("X-Neko-Agent-Room"))
+	}
 	var pending struct {
 		RequestID string `json:"request_id"`
 		PollToken string `json:"poll_token"`
@@ -312,8 +321,8 @@ func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
 		t.Fatal(err)
 	}
 	patchedReq := call("PATCH", "/rooms/stable/agent/requests/"+pending.RequestID, `{"label":"bot-b"}`, "Bearer "+pending.PollToken, nil)
-	if patchedReq.Code != http.StatusOK || patchedReq.Header().Get("X-Neko-Agent-Label") != "bot-b" {
-		t.Fatalf("PATCH pending request failed: %d label=%q body=%s", patchedReq.Code, patchedReq.Header().Get("X-Neko-Agent-Label"), patchedReq.Body.String())
+	if patchedReq.Code != http.StatusOK || patchedReq.Header().Get("X-Neko-Agent-Label") != "bot-b" || patchedReq.Header().Get("X-Agent-Label") != "bot-b" || patchedReq.Header().Get("X-Agent-Scope") != "stable" {
+		t.Fatalf("PATCH pending request failed: %d label=%q unified=%q scope=%q body=%s", patchedReq.Code, patchedReq.Header().Get("X-Neko-Agent-Label"), patchedReq.Header().Get("X-Agent-Label"), patchedReq.Header().Get("X-Agent-Scope"), patchedReq.Body.String())
 	}
 	if w := call("POST", "/manage/api/agent/rooms/stable/requests/"+pending.RequestID+"/approve", `{}`, "admin", nil); w.Code != http.StatusOK {
 		t.Fatalf("approve failed: %d %s", w.Code, w.Body.String())
@@ -327,15 +336,20 @@ func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
 	}
 
 	meGet := call("GET", "/rooms/stable/agent/me", "", "Bearer "+pickup.Token, nil)
-	if meGet.Code != http.StatusOK || meGet.Header().Get("X-Neko-Agent-Label") != "bot-b" || meGet.Header().Get("X-Neko-Agent-Edit-Url") != "https://neko.example.test/rooms/stable/agent/me" {
+	if meGet.Code != http.StatusOK ||
+		meGet.Header().Get("X-Neko-Agent-Label") != "bot-b" ||
+		meGet.Header().Get("X-Agent-Label") != "bot-b" ||
+		meGet.Header().Get("X-Agent-Scope") != "stable" ||
+		meGet.Header().Get("X-Neko-Agent-Edit-Url") != "https://neko.example.test/rooms/stable/agent/me" ||
+		meGet.Header().Get("X-Agent-Edit-Url") != "https://neko.example.test/rooms/stable/agent/me" {
 		t.Fatalf("GET /agent/me failed: %d headers=%v body=%s", meGet.Code, meGet.Header(), meGet.Body.String())
 	}
 	mePatch := call("PATCH", "/rooms/stable/agent/me", `{"label":"bot-c: final"}`, "Bearer "+pickup.Token, nil)
-	if mePatch.Code != http.StatusOK || mePatch.Header().Get("X-Neko-Agent-Label") != "bot-c: final" {
+	if mePatch.Code != http.StatusOK || mePatch.Header().Get("X-Neko-Agent-Label") != "bot-c: final" || mePatch.Header().Get("X-Agent-Label") != "bot-c: final" {
 		t.Fatalf("PATCH /agent/me failed: %d headers=%v body=%s", mePatch.Code, mePatch.Header(), mePatch.Body.String())
 	}
 
-	// Withdraw another pending request via DELETE
+	// Withdraw another pending request via DELETE (terminal state omits edit URL headers)
 	created2 := call("POST", "/rooms/stable/agent/requests", `{"label":"temp-bot"}`, "", nil)
 	var pending2 struct {
 		RequestID string `json:"request_id"`
@@ -347,6 +361,15 @@ func TestAgentMeAndPendingEditWithdrawRoutingAndCORS(t *testing.T) {
 	deleted := call("DELETE", "/rooms/stable/agent/requests/"+pending2.RequestID, "", "Bearer "+pending2.PollToken, nil)
 	if deleted.Code != http.StatusOK || !strings.Contains(deleted.Body.String(), `"status":"cancelled"`) {
 		t.Fatalf("DELETE pending request failed: %d %s", deleted.Code, deleted.Body.String())
+	}
+	if _, hasLegacy := deleted.Header()["X-Neko-Agent-Edit-Url"]; hasLegacy {
+		t.Fatalf("DELETE cancelled request should omit X-Neko-Agent-Edit-Url, got %v", deleted.Header()["X-Neko-Agent-Edit-Url"])
+	}
+	if _, hasUnified := deleted.Header()["X-Agent-Edit-Url"]; hasUnified {
+		t.Fatalf("DELETE cancelled request should omit X-Agent-Edit-Url, got %v", deleted.Header()["X-Agent-Edit-Url"])
+	}
+	if deleted.Header().Get("X-Agent-Scope") != "stable" || deleted.Header().Get("X-Agent-Id") != pending2.RequestID {
+		t.Fatalf("DELETE cancelled request missing unified headers: %v", deleted.Header())
 	}
 }
 

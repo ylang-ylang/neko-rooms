@@ -109,12 +109,12 @@ func (s *Server) Init(cmd *cobra.Command) error {
 
 	// Approval Hub Adapter
 
-	cmd.PersistentFlags().String("approval.hub.url", "", "Approval Hub base URL for outbound approval events, e.g. http://127.0.0.1:28780")
+	cmd.PersistentFlags().String("approval.hub.url", "", "Approval Hub (SealAuth) base URL for outbound approval events, e.g. http://127.0.0.1:28780")
 	s.approvalHubURLFlag = cmd.PersistentFlags().Lookup("approval.hub.url")
 	if err := viper.BindPFlag("approval.hub.url", s.approvalHubURLFlag); err != nil {
 		return err
 	}
-	if err := viper.BindEnv("approval.hub.url", "APPROVAL_HUB_URL", "NEKO_ROOMS_APPROVAL_HUB_URL"); err != nil {
+	if err := viper.BindEnv("approval.hub.url", "SEALAUTH_URL", "APPROVAL_HUB_URL", "NEKO_ROOMS_APPROVAL_HUB_URL"); err != nil {
 		return err
 	}
 
@@ -123,7 +123,7 @@ func (s *Server) Init(cmd *cobra.Command) error {
 	if err := viper.BindPFlag("approval.hub.service_id", s.approvalHubServiceIDFlag); err != nil {
 		return err
 	}
-	if err := viper.BindEnv("approval.hub.service_id", "APPROVAL_HUB_SERVICE_ID", "NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID"); err != nil {
+	if err := viper.BindEnv("approval.hub.service_id", "SEALAUTH_SERVICE_ID", "APPROVAL_HUB_SERVICE_ID", "NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID"); err != nil {
 		return err
 	}
 
@@ -132,7 +132,7 @@ func (s *Server) Init(cmd *cobra.Command) error {
 	if err := viper.BindPFlag("approval.hub.secret", s.approvalHubSecretFlag); err != nil {
 		return err
 	}
-	if err := viper.BindEnv("approval.hub.secret", "APPROVAL_HUB_SECRET", "NEKO_ROOMS_APPROVAL_HUB_SECRET"); err != nil {
+	if err := viper.BindEnv("approval.hub.secret", "SEALAUTH_SECRET", "APPROVAL_HUB_SECRET", "NEKO_ROOMS_APPROVAL_HUB_SECRET"); err != nil {
 		return err
 	}
 
@@ -171,15 +171,14 @@ func (s *Server) Init(cmd *cobra.Command) error {
 	return nil
 }
 
-func resolveApprovalHubSetting(flag *pflag.Flag, viperKey, stdEnv, prefixedEnv, fallback string) string {
+func resolveApprovalHubSetting(flag *pflag.Flag, viperKey, fallback string, envNames ...string) string {
 	if flag != nil && flag.Changed {
 		return flag.Value.String()
 	}
-	if v, ok := os.LookupEnv(stdEnv); ok && v != "" {
-		return v
-	}
-	if v, ok := os.LookupEnv(prefixedEnv); ok && v != "" {
-		return v
+	for _, envName := range envNames {
+		if v, ok := os.LookupEnv(envName); ok && v != "" {
+			return v
+		}
 	}
 	if v := viper.GetString(viperKey); v != "" {
 		return v
@@ -198,16 +197,19 @@ func (s *Server) Set() {
 	s.AgentPublicURL = viper.GetString("agent.public_url")
 
 	s.ApprovalHub.URL = strings.TrimSpace(resolveApprovalHubSetting(
-		s.approvalHubURLFlag, "approval.hub.url", "APPROVAL_HUB_URL", "NEKO_ROOMS_APPROVAL_HUB_URL", "",
+		s.approvalHubURLFlag, "approval.hub.url", "",
+		"SEALAUTH_URL", "APPROVAL_HUB_URL", "NEKO_ROOMS_APPROVAL_HUB_URL",
 	))
 	s.ApprovalHub.ServiceID = strings.TrimSpace(resolveApprovalHubSetting(
-		s.approvalHubServiceIDFlag, "approval.hub.service_id", "APPROVAL_HUB_SERVICE_ID", "NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID", "neko",
+		s.approvalHubServiceIDFlag, "approval.hub.service_id", "neko",
+		"SEALAUTH_SERVICE_ID", "APPROVAL_HUB_SERVICE_ID", "NEKO_ROOMS_APPROVAL_HUB_SERVICE_ID",
 	))
 	if s.ApprovalHub.ServiceID == "" {
 		s.ApprovalHub.ServiceID = "neko"
 	}
 	s.ApprovalHub.Secret = resolveApprovalHubSetting(
-		s.approvalHubSecretFlag, "approval.hub.secret", "APPROVAL_HUB_SECRET", "NEKO_ROOMS_APPROVAL_HUB_SECRET", "",
+		s.approvalHubSecretFlag, "approval.hub.secret", "",
+		"SEALAUTH_SECRET", "APPROVAL_HUB_SECRET", "NEKO_ROOMS_APPROVAL_HUB_SECRET",
 	)
 
 	s.Admin.Static = viper.GetString("admin.static")
