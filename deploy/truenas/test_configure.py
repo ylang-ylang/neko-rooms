@@ -117,6 +117,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("proxy_set_header X-Forwarded-Proto http", (state / "nginx.conf").read_text())
         room_location = (state / "nginx.conf").read_text().split("location /room/ {", 1)[1].split("}", 1)[0]
         self.assertNotIn("proxy_set_header", room_location)  # Preserve inherited WebSocket headers.
+        agent_location = (state / "nginx.conf").read_text().split("location ~ ^/room/[^/]+/(?:json(?:/.*)?|devtools/.*|agent(?:/.*)?)$ {", 1)[1].split("}", 1)[0]
+        self.assertIn("proxy_pass $manager$request_uri;", agent_location)
+        self.assertNotIn("proxy_set_header", agent_location)
+        self.assertNotIn("sub_filter", agent_location)
+        self.assertNotIn("limit_req", agent_location)
+        self.assertNotIn("add_header", agent_location)
         adapter_location = (state / "nginx.conf").read_text().split("location /approval-adapter/ {", 1)[1].split("}", 1)[0]
         self.assertIn("proxy_pass $manager$request_uri;", adapter_location)
         self.assertNotIn("proxy_set_header", adapter_location)
@@ -300,6 +306,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("proxy_set_header X-Forwarded-Proto https;", nginx)
         self.assertIn("proxy_set_header X-Forwarded-Port 22222;", nginx)
         self.assertIn("location /room/", nginx)
+        agent_location = nginx.split("location ~ ^/room/[^/]+/(?:json(?:/.*)?|devtools/.*|agent(?:/.*)?)$ {", 1)[1].split("}", 1)[0]
+        self.assertIn("proxy_pass $manager$request_uri;", agent_location)
+        self.assertNotIn("proxy_set_header", agent_location)
+        self.assertNotIn("sub_filter", agent_location)
+        self.assertNotIn("limit_req", agent_location)
+        self.assertNotIn("add_header", agent_location)
         adapter_location = nginx.split("location /approval-adapter/ {", 1)[1].split("}", 1)[0]
         self.assertIn("proxy_pass $manager$request_uri;", adapter_location)
         self.assertNotIn("proxy_set_header", adapter_location)

@@ -1064,7 +1064,7 @@ func (m *Manager) handleAdapterApproveRequest(w http.ResponseWriter, r *http.Req
 			if base, err := m.roomURL(r, roomName); err == nil {
 				cdpURL = base.String()
 			} else {
-				cdpURL = "/rooms/" + roomName + "/"
+				cdpURL = m.roomPathPrefix + "/" + roomName + "/"
 			}
 		}
 		return cdpURL, m.viewerURLFromCDPURL(cdpURL, roomName), nil

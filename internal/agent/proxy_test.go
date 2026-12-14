@@ -347,15 +347,20 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 	rooms := &fakeRooms{entries: map[string]types.RoomEntry{
 		"ylangs": {Name: "ylangs", ID: "aaaaaaaaaaaa", Running: true},
 	}}
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer hub.Close()
 	secretBytes := []byte("room-url-adapter-test-secret-32b")
 	secret := "whsec_" + base64.StdEncoding.EncodeToString(secretBytes)
 	m, err := NewWithOptions(rooms, Options{
-		PublicURL:            "https://neko.cn.csylang.uk/rooms/",
+		PublicURL:            "https://neko.cn.csylang.uk/room/",
 		AdminPathPrefix:      "/manage",
 		RoomPathPrefix:       "/room/",
-		ApprovalHubURL:       "https://sealauth.example.test",
+		ApprovalHubURL:       hub.URL,
 		ApprovalHubServiceID: "neko",
 		ApprovalHubSecret:    secret,
+		ApprovalHubClient:    hub.Client(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -365,6 +370,7 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 	router := chi.NewRouter()
 	router.Route("/manage/api", m.Mount)
 	router.Route("/approval-adapter/v1", m.MountApprovalAdapter)
+	router.Handle("/room/{roomName}/*", m)
 	router.Handle("/rooms/{roomName}/*", m)
 
 	doJSON := func(method, target, body, bearer string, extraHeaders map[string]string) *httptest.ResponseRecorder {
@@ -384,46 +390,54 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 	}
 
 	const wantRoomURL = "https://neko.cn.csylang.uk/room/ylangs/"
-	const wantCDPURL = "https://neko.cn.csylang.uk/rooms/ylangs/"
+	const wantCDPURL = wantRoomURL
+	const wantRequestURL = wantRoomURL + "agent/requests"
 
-	// 1. Prompt endpoint includes room_url.
+	// 1. Prompt endpoint emits canonical /room/<room>/ URLs.
 	wPrompt := doJSON(http.MethodGet, "/manage/api/agent/rooms/ylangs/prompt", "", "", nil)
 	if wPrompt.Code != http.StatusOK {
 		t.Fatalf("GET prompt failed: %d %s", wPrompt.Code, wPrompt.Body.String())
 	}
 	var promptOut struct {
-		RoomURL string `json:"room_url"`
+		RoomURL    string `json:"room_url"`
+		RequestURL string `json:"request_url"`
+		Prompt     string `json:"prompt"`
 	}
 	if err := json.Unmarshal(wPrompt.Body.Bytes(), &promptOut); err != nil {
 		t.Fatal(err)
 	}
-	if promptOut.RoomURL != wantRoomURL {
-		t.Fatalf("prompt room_url = %q, want %q", promptOut.RoomURL, wantRoomURL)
+	if promptOut.RoomURL != wantRoomURL || promptOut.RequestURL != wantRequestURL || !strings.Contains(promptOut.Prompt, wantRequestURL) {
+		t.Fatalf("prompt output = %+v, want room_url=%q request_url=%q", promptOut, wantRoomURL, wantRequestURL)
 	}
 
-	// 2. POST /rooms/ylangs/agent/requests returns room_url and human-viewing guidance.
-	wCreate := doJSON(http.MethodPost, "/rooms/ylangs/agent/requests", `{"label":"bot: check"}`, "", nil)
+	// 2. POST /room/ylangs/agent/requests returns unified room_url, canonical poll_url, headers, and instructions.
+	wCreate := doJSON(http.MethodPost, "/room/ylangs/agent/requests", `{"label":"bot: check"}`, "", nil)
 	if wCreate.Code != http.StatusCreated {
 		t.Fatalf("POST request failed: %d %s", wCreate.Code, wCreate.Body.String())
 	}
 	var created struct {
 		RequestID    string `json:"request_id"`
 		RoomURL      string `json:"room_url"`
+		PollURL      string `json:"poll_url"`
 		PollToken    string `json:"poll_token"`
 		Instructions string `json:"instructions"`
 	}
 	if err := json.Unmarshal(wCreate.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.RoomURL != wantRoomURL {
-		t.Fatalf("POST create room_url = %q, want %q", created.RoomURL, wantRoomURL)
+	wantPollURL := wantRoomURL + "agent/requests/" + created.RequestID
+	if created.RoomURL != wantRoomURL || created.PollURL != wantPollURL {
+		t.Fatalf("POST create urls: room_url=%q (want %q), poll_url=%q (want %q)", created.RoomURL, wantRoomURL, created.PollURL, wantPollURL)
 	}
-	if !strings.Contains(created.Instructions, wantRoomURL) || !strings.Contains(created.Instructions, "NEVER") {
-		t.Fatalf("POST create instructions missing room_url warning:\n%s", created.Instructions)
+	if got := wCreate.Header().Get(HeaderUnifiedAgentEditURL); got != wantPollURL {
+		t.Fatalf("X-Agent-Edit-Url = %q, want %q", got, wantPollURL)
+	}
+	if !strings.Contains(created.Instructions, wantRoomURL) || strings.Contains(created.Instructions, "/rooms/ylangs/") {
+		t.Fatalf("POST create instructions unexpected:\n%s", created.Instructions)
 	}
 
-	// 3. Pending poll & pending PATCH both include room_url.
-	wPending := doJSON(http.MethodGet, "/rooms/ylangs/agent/requests/"+created.RequestID, "", created.PollToken, nil)
+	// 3. Pending poll & pending PATCH both work on canonical /room/ and return unified room_url.
+	wPending := doJSON(http.MethodGet, "/room/ylangs/agent/requests/"+created.RequestID, "", created.PollToken, nil)
 	if wPending.Code != http.StatusOK {
 		t.Fatalf("GET pending poll failed: %d %s", wPending.Code, wPending.Body.String())
 	}
@@ -437,7 +451,7 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 		t.Fatalf("GET pending room_url = %q, want %q", pendingOut.RoomURL, wantRoomURL)
 	}
 
-	wPatchPending := doJSON(http.MethodPatch, "/rooms/ylangs/agent/requests/"+created.RequestID, `{"label":"bot: updated"}`, created.PollToken, nil)
+	wPatchPending := doJSON(http.MethodPatch, "/room/ylangs/agent/requests/"+created.RequestID, `{"label":"bot: updated"}`, created.PollToken, nil)
 	if wPatchPending.Code != http.StatusOK {
 		t.Fatalf("PATCH pending failed: %d %s", wPatchPending.Code, wPatchPending.Body.String())
 	}
@@ -451,12 +465,12 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 		t.Fatalf("PATCH pending room_url = %q, want %q", patchPendingOut.RoomURL, wantRoomURL)
 	}
 
-	// 4. Owner UI approve -> approved pickup includes room_url, cdp_url, and explicit guidance.
+	// 4. Owner UI approve -> approved pickup has room_url == cdp_url == canonical /room/ylangs/ and clear unified guidance.
 	wApprove := doJSON(http.MethodPost, "/manage/api/agent/rooms/ylangs/requests/"+created.RequestID+"/approve", `{}`, "", nil)
 	if wApprove.Code != http.StatusOK {
 		t.Fatalf("approve failed: %d %s", wApprove.Code, wApprove.Body.String())
 	}
-	wPickup := doJSON(http.MethodGet, "/rooms/ylangs/agent/requests/"+created.RequestID, "", created.PollToken, nil)
+	wPickup := doJSON(http.MethodGet, "/room/ylangs/agent/requests/"+created.RequestID, "", created.PollToken, nil)
 	if wPickup.Code != http.StatusOK {
 		t.Fatalf("GET approved pickup failed: %d %s", wPickup.Code, wPickup.Body.String())
 	}
@@ -473,43 +487,58 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 		t.Fatalf("approved pickup urls: room_url=%q (want %q), cdp_url=%q (want %q)", pickup.RoomURL, wantRoomURL, pickup.CDPURL, wantCDPURL)
 	}
 	for _, needle := range []string{
-		"Human viewer URL (room_url): " + wantRoomURL,
-		"give them room_url (" + wantRoomURL + "), NEVER cdp_url (" + wantCDPURL,
+		"Room & CDP URL (room_url / cdp_url): " + wantRoomURL,
+		"give them " + wantRoomURL,
+		"exact same URL humans open in a browser",
+		"GET " + wantRoomURL + "agent/me",
+		"PATCH " + wantRoomURL + "agent/me",
+		"PUT " + strings.TrimRight(wantRoomURL, "/") + "/json/new",
+		"private 0600 file",
 	} {
 		if !strings.Contains(pickup.Instructions, needle) {
 			t.Errorf("approved instructions missing %q:\n%s", needle, pickup.Instructions)
 		}
 	}
-
-	// 5. GET and PATCH /rooms/ylangs/agent/me both return room_url.
-	wMeGet := doJSON(http.MethodGet, "/rooms/ylangs/agent/me", "", pickup.Token, nil)
-	if wMeGet.Code != http.StatusOK {
-		t.Fatalf("GET /agent/me failed: %d %s", wMeGet.Code, wMeGet.Body.String())
-	}
-	var meOut struct {
-		RoomURL string `json:"room_url"`
-	}
-	if err := json.Unmarshal(wMeGet.Body.Bytes(), &meOut); err != nil {
-		t.Fatal(err)
-	}
-	if meOut.RoomURL != wantRoomURL {
-		t.Fatalf("GET /agent/me room_url = %q, want %q", meOut.RoomURL, wantRoomURL)
+	if strings.Contains(pickup.Instructions, "/rooms/ylangs/") {
+		t.Errorf("approved instructions still mention legacy /rooms/ylangs/:\n%s", pickup.Instructions)
 	}
 
-	wMePatch := doJSON(http.MethodPatch, "/rooms/ylangs/agent/me", `{"label":"bot: active"}`, pickup.Token, nil)
+	// 5. GET and PATCH /room/ylangs/agent/me (and legacy /rooms/ylangs/agent/me) both work and emit canonical edit URL.
+	for _, mePath := range []string{"/room/ylangs/agent/me", "/rooms/ylangs/agent/me"} {
+		wMeGet := doJSON(http.MethodGet, mePath, "", pickup.Token, nil)
+		if wMeGet.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d %s", mePath, wMeGet.Code, wMeGet.Body.String())
+		}
+		var meOut struct {
+			RoomURL string `json:"room_url"`
+		}
+		if err := json.Unmarshal(wMeGet.Body.Bytes(), &meOut); err != nil {
+			t.Fatal(err)
+		}
+		if meOut.RoomURL != wantRoomURL {
+			t.Fatalf("GET %s room_url = %q, want %q", mePath, meOut.RoomURL, wantRoomURL)
+		}
+		if got := wMeGet.Header().Get(HeaderUnifiedAgentEditURL); got != wantRoomURL+"agent/me" {
+			t.Fatalf("GET %s X-Agent-Edit-Url = %q, want %q", mePath, got, wantRoomURL+"agent/me")
+		}
+	}
+
+	wMePatch := doJSON(http.MethodPatch, "/room/ylangs/agent/me", `{"label":"bot: active"}`, pickup.Token, nil)
 	if wMePatch.Code != http.StatusOK {
 		t.Fatalf("PATCH /agent/me failed: %d %s", wMePatch.Code, wMePatch.Body.String())
 	}
-	meOut.RoomURL = ""
-	if err := json.Unmarshal(wMePatch.Body.Bytes(), &meOut); err != nil {
+	var mePatchOut struct {
+		RoomURL string `json:"room_url"`
+	}
+	if err := json.Unmarshal(wMePatch.Body.Bytes(), &mePatchOut); err != nil {
 		t.Fatal(err)
 	}
-	if meOut.RoomURL != wantRoomURL {
-		t.Fatalf("PATCH /agent/me room_url = %q, want %q", meOut.RoomURL, wantRoomURL)
+	if mePatchOut.RoomURL != wantRoomURL {
+		t.Fatalf("PATCH /agent/me room_url = %q, want %q", mePatchOut.RoomURL, wantRoomURL)
 	}
 
-	// 6. Approval Adapter approve also populates room_url and instructions on pickup.
-	wCreate2 := doJSON(http.MethodPost, "/rooms/ylangs/agent/requests", `{"label":"bot: adapter"}`, "", nil)
+	// 6. Approval Adapter approve also populates unified room_url == cdp_url and instructions on pickup.
+	wCreate2 := doJSON(http.MethodPost, "/room/ylangs/agent/requests", `{"label":"bot: adapter"}`, "", nil)
 	if wCreate2.Code != http.StatusCreated {
 		t.Fatalf("second POST request failed: %d %s", wCreate2.Code, wCreate2.Body.String())
 	}
@@ -532,7 +561,7 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 	if wAdapterApprove.Code != http.StatusOK {
 		t.Fatalf("adapter approve failed: %d %s", wAdapterApprove.Code, wAdapterApprove.Body.String())
 	}
-	wPickup2 := doJSON(http.MethodGet, "/rooms/ylangs/agent/requests/"+created2.RequestID, "", created2.PollToken, nil)
+	wPickup2 := doJSON(http.MethodGet, "/room/ylangs/agent/requests/"+created2.RequestID, "", created2.PollToken, nil)
 	if wPickup2.Code != http.StatusOK {
 		t.Fatalf("second approved pickup failed: %d %s", wPickup2.Code, wPickup2.Body.String())
 	}
@@ -547,7 +576,7 @@ func TestRoomURLReturnedAcrossAgentEndpointsAndInstructions(t *testing.T) {
 	if pickup2.RoomURL != wantRoomURL || pickup2.CDPURL != wantCDPURL {
 		t.Fatalf("adapter approved pickup urls: room_url=%q (want %q), cdp_url=%q (want %q)", pickup2.RoomURL, wantRoomURL, pickup2.CDPURL, wantCDPURL)
 	}
-	if !strings.Contains(pickup2.Instructions, "Human viewer URL (room_url): "+wantRoomURL) {
-		t.Fatalf("adapter approved instructions missing room_url:\n%s", pickup2.Instructions)
+	if !strings.Contains(pickup2.Instructions, "Room & CDP URL (room_url / cdp_url): "+wantRoomURL) {
+		t.Fatalf("adapter approved instructions missing canonical URL:\n%s", pickup2.Instructions)
 	}
 }

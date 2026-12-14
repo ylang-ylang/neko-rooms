@@ -455,10 +455,10 @@ func TestApprovalAdapterRoutingAndAuthIsolation(t *testing.T) {
 	})
 }
 
-func TestRoomsRootRedirectsToHumanViewerWhenRoomPathPrefixDistinct(t *testing.T) {
+func TestUnifiedRoomPathRoutingAndSilentLegacyCompat(t *testing.T) {
 	rooms := agentTestRooms{}
 	agentManager, err := agent.NewWithOptions(rooms, agent.Options{
-		PublicURL:       "https://neko.cn.csylang.uk/rooms/",
+		PublicURL:       "https://neko.cn.csylang.uk/room/",
 		AdminPathPrefix: "/manage",
 		RoomPathPrefix:  "/room/",
 	})
@@ -474,80 +474,185 @@ func TestRoomsRootRedirectsToHumanViewerWhenRoomPathPrefixDistinct(t *testing.T)
 		w.WriteHeader(http.StatusTeapot)
 	}), agentManager)
 
-	// GET and HEAD on /rooms/{room} and /rooms/{room}/ redirect cleanly to /room/{room}/ without query forwarding.
-	for _, tc := range []struct {
-		method string
-		path   string
-		want   string
-	}{
-		{http.MethodGet, "/rooms/ylangs", "/room/ylangs/"},
-		{http.MethodGet, "/rooms/ylangs/", "/room/ylangs/"},
-		{http.MethodHead, "/rooms/ylangs", "/room/ylangs/"},
-		{http.MethodHead, "/rooms/ylangs/", "/room/ylangs/"},
-		{http.MethodGet, "/rooms/ylangs?wait=1&foo=bar", "/room/ylangs/"},
-		{http.MethodGet, "/rooms/my.room-1/", "/room/my.room-1/"},
-	} {
-		req := httptest.NewRequest(tc.method, tc.path, nil)
-		req.Header.Set("Cookie", "neko_admin_session=secret")
+	call := func(method, target, body, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		if auth == "admin" {
+			req.SetBasicAuth("native-admin", "native-password")
+		} else if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if strings.HasSuffix(target, "/api/ws") {
+			req.Header.Set("Connection", "Upgrade")
+			req.Header.Set("Upgrade", "websocket")
+		}
 		w := httptest.NewRecorder()
 		manager.router.ServeHTTP(w, req)
-		if w.Code != http.StatusFound {
-			t.Errorf("%s %s: status = %d, want 302", tc.method, tc.path, w.Code)
-			continue
-		}
-		if got := w.Header().Get("Location"); got != tc.want {
-			t.Errorf("%s %s: Location = %q, want %q", tc.method, tc.path, got, tc.want)
-		}
-		if got := w.Header().Get("Cache-Control"); got != "no-store" {
-			t.Errorf("%s %s: Cache-Control = %q, want no-store", tc.method, tc.path, got)
-		}
-		if w.Header().Get("X-Room-Proxy-Path") != "" {
-			t.Errorf("%s %s: unexpectedly hit proxy handler", tc.method, tc.path)
-		}
-		if w.Header().Get("Set-Cookie") != "" || strings.Contains(w.Body.String(), "secret") {
-			t.Errorf("%s %s: leaked cookie/secret in redirect response", tc.method, tc.path)
-		}
+		return w
 	}
 
-	// Non-GET/HEAD, invalid room names, and non-root subpaths do NOT redirect.
-	for _, tc := range []struct {
-		method string
-		path   string
-	}{
-		{http.MethodPost, "/rooms/ylangs"},
-		{http.MethodPost, "/rooms/ylangs/"},
-		{http.MethodGet, "/rooms/-invalid"},
-		{http.MethodGet, "/rooms/-invalid/"},
-		{http.MethodGet, "/rooms/.invalid"},
-		{http.MethodGet, "/rooms/ylangs/index.html"},
-		{http.MethodGet, "/rooms/ylangs/ws"},
+	// 1. GET /manage/api/agent/rooms/stable/prompt emits canonical /room/stable/agent/requests.
+	wPrompt := call(http.MethodGet, "/manage/api/agent/rooms/stable/prompt", "", "admin")
+	if wPrompt.Code != http.StatusOK {
+		t.Fatalf("GET prompt failed: %d %s", wPrompt.Code, wPrompt.Body.String())
+	}
+	var promptResp struct {
+		RoomURL    string `json:"room_url"`
+		RequestURL string `json:"request_url"`
+		Prompt     string `json:"prompt"`
+	}
+	if err := json.Unmarshal(wPrompt.Body.Bytes(), &promptResp); err != nil {
+		t.Fatal(err)
+	}
+	if promptResp.RoomURL != "https://neko.cn.csylang.uk/room/stable/" ||
+		promptResp.RequestURL != "https://neko.cn.csylang.uk/room/stable/agent/requests" ||
+		!strings.Contains(promptResp.Prompt, "https://neko.cn.csylang.uk/room/stable/agent/requests") {
+		t.Fatalf("unexpected canonical prompt response: %+v", promptResp)
+	}
+
+	// 2. Full Agent flow works directly under canonical /room/stable/ (outside Owner auth).
+	wCreate := call(http.MethodPost, "/room/stable/agent/requests", `{"label":"bot: canonical"}`, "")
+	if wCreate.Code != http.StatusCreated {
+		t.Fatalf("POST /room/stable/agent/requests failed: %d %s", wCreate.Code, wCreate.Body.String())
+	}
+	var created struct {
+		RequestID string `json:"request_id"`
+		RoomURL   string `json:"room_url"`
+		PollURL   string `json:"poll_url"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(wCreate.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	wantReqURL := "https://neko.cn.csylang.uk/room/stable/agent/requests/" + created.RequestID
+	if created.RoomURL != "https://neko.cn.csylang.uk/room/stable/" || created.PollURL != wantReqURL {
+		t.Fatalf("unexpected canonical create URLs: %+v", created)
+	}
+	if got := wCreate.Header().Get("X-Agent-Edit-Url"); got != wantReqURL {
+		t.Fatalf("X-Agent-Edit-Url = %q, want %q", got, wantReqURL)
+	}
+
+	// PATCH pending request under /room/stable/agent/requests/{id}
+	if w := call(http.MethodPatch, "/room/stable/agent/requests/"+created.RequestID, `{"label":"bot: patched"}`, "Bearer "+created.PollToken); w.Code != http.StatusOK {
+		t.Fatalf("PATCH canonical pending request failed: %d %s", w.Code, w.Body.String())
+	}
+	// Approve and pick up via GET /room/stable/agent/requests/{id}
+	if w := call(http.MethodPost, "/manage/api/agent/rooms/stable/requests/"+created.RequestID+"/approve", `{}`, "admin"); w.Code != http.StatusOK {
+		t.Fatalf("approve failed: %d %s", w.Code, w.Body.String())
+	}
+	wPickup := call(http.MethodGet, "/room/stable/agent/requests/"+created.RequestID, "", "Bearer "+created.PollToken)
+	if wPickup.Code != http.StatusOK {
+		t.Fatalf("GET canonical pickup failed: %d %s", wPickup.Code, wPickup.Body.String())
+	}
+	var pickup struct {
+		RoomURL string `json:"room_url"`
+		CDPURL  string `json:"cdp_url"`
+		Token   string `json:"token"`
+	}
+	if err := json.Unmarshal(wPickup.Body.Bytes(), &pickup); err != nil {
+		t.Fatal(err)
+	}
+	if pickup.RoomURL != "https://neko.cn.csylang.uk/room/stable/" || pickup.CDPURL != "https://neko.cn.csylang.uk/room/stable/" {
+		t.Fatalf("pickup URLs not unified: %+v", pickup)
+	}
+
+	// GET & PATCH /room/stable/agent/me work with the active key.
+	if w := call(http.MethodGet, "/room/stable/agent/me", "", "Bearer "+pickup.Token); w.Code != http.StatusOK || w.Header().Get("X-Agent-Edit-Url") != "https://neko.cn.csylang.uk/room/stable/agent/me" {
+		t.Fatalf("GET /room/stable/agent/me failed: %d %v %s", w.Code, w.Header(), w.Body.String())
+	}
+	if w := call(http.MethodPatch, "/room/stable/agent/me", `{"label":"bot: active"}`, "Bearer "+pickup.Token); w.Code != http.StatusOK {
+		t.Fatalf("PATCH /room/stable/agent/me failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// DELETE pending request under /room/stable/agent/requests/{id} works cleanly.
+	wCreate2 := call(http.MethodPost, "/room/stable/agent/requests", `{"label":"bot: temp"}`, "")
+	var created2 struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(wCreate2.Body.Bytes(), &created2); err != nil {
+		t.Fatal(err)
+	}
+	if w := call(http.MethodDelete, "/room/stable/agent/requests/"+created2.RequestID, "", "Bearer "+created2.PollToken); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"cancelled"`) {
+		t.Fatalf("DELETE canonical pending request failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Canonical /room/stable/json* and /room/stable/devtools/* route to agentHandler (401 Bearer without token, 403 wrong room).
+	for _, p := range []string{"/room/stable/json", "/room/stable/json/", "/room/stable/json/version", "/room/stable/devtools/browser/abc", "/room/stable/devtools/page/xyz"} {
+		w := call(http.MethodGet, p, "", "")
+		if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != "Bearer" || w.Header().Get("X-Room-Proxy-Path") != "" {
+			t.Errorf("canonical Agent CDP %s: status=%d auth=%q proxy=%q", p, w.Code, w.Header().Get("WWW-Authenticate"), w.Header().Get("X-Room-Proxy-Path"))
+		}
+	}
+	if w := call(http.MethodGet, "/room/other/json/version", "", "Bearer "+pickup.Token); w.Code != http.StatusForbidden {
+		t.Errorf("canonical wrong-room CDP returned %d, want 403", w.Code)
+	}
+
+	// 3. Human viewer & room signaling under /room/stable/ still route normally to proxyHandler (zero collision).
+	for _, p := range []string{
+		"/room/stable", "/room/stable/", "/room/stable/index.html",
+		"/room/stable/assets/app.js", "/room/stable/api/login", "/room/stable/api/ws",
+		"/room/stable/json-assets.js",
 	} {
-		w := httptest.NewRecorder()
-		manager.router.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
-		if w.Code != http.StatusTeapot {
-			t.Errorf("%s %s: status = %d, want 418 proxy fallback", tc.method, tc.path, w.Code)
+		w := call(http.MethodGet, p, "", "")
+		if w.Code != http.StatusTeapot || w.Header().Get("X-Room-Proxy-Path") != p {
+			t.Errorf("human room route %s did not reach room proxy: status=%d proxy=%q", p, w.Code, w.Header().Get("X-Room-Proxy-Path"))
 		}
 	}
 
-	// Agent & CDP routes under /rooms/{room}/ remain completely unaffected.
-	wCreate := httptest.NewRecorder()
-	manager.router.ServeHTTP(wCreate, httptest.NewRequest(http.MethodPost, "/rooms/stable/agent/requests", strings.NewReader(`{"label":"bot"}`)))
-	if wCreate.Code != http.StatusCreated || !strings.Contains(wCreate.Body.String(), `"room_url":"https://neko.cn.csylang.uk/room/stable/"`) {
-		t.Fatalf("POST /rooms/stable/agent/requests affected by redirect: %d %s", wCreate.Code, wCreate.Body.String())
+	// 4. Silent legacy /rooms/{room}/(agent|json|devtools)... still works for existing keys.
+	if w := call(http.MethodGet, "/rooms/stable/agent/me", "", "Bearer "+pickup.Token); w.Code != http.StatusOK {
+		t.Fatalf("legacy GET /rooms/stable/agent/me failed: %d %s", w.Code, w.Body.String())
 	}
-	for _, agentPath := range []string{
+	for _, legacyPath := range []string{
 		"/rooms/stable/agent/me",
+		"/rooms/stable/json",
 		"/rooms/stable/json/version",
 		"/rooms/stable/devtools/browser/abc",
 	} {
-		w := httptest.NewRecorder()
-		manager.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, agentPath, nil))
+		w := call(http.MethodGet, legacyPath, "", "")
 		if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != "Bearer" {
-			t.Errorf("GET %s affected by redirect: status=%d auth=%q", agentPath, w.Code, w.Header().Get("WWW-Authenticate"))
+			t.Errorf("legacy %s: status=%d auth=%q, want 401 Bearer", legacyPath, w.Code, w.Header().Get("WWW-Authenticate"))
+		}
+	}
+	wLegacyCreate := call(http.MethodPost, "/rooms/stable/agent/requests", `{"label":"bot: legacy"}`, "")
+	if wLegacyCreate.Code != http.StatusCreated || !strings.Contains(wLegacyCreate.Body.String(), `"room_url":"https://neko.cn.csylang.uk/room/stable/"`) {
+		t.Fatalf("legacy POST /rooms/stable/agent/requests failed: %d %s", wLegacyCreate.Code, wLegacyCreate.Body.String())
+	}
+
+	// 5. /rooms/{room}, /rooms/{room}/, /rooms, /rooms/, and non-agent /rooms subpaths return clean 404 Not Found
+	// (NO 302 redirect, NO "Room not found!" wait page, never hits room proxy).
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/rooms"},
+		{http.MethodGet, "/rooms/"},
+		{http.MethodGet, "/rooms/ylangs"},
+		{http.MethodGet, "/rooms/ylangs/"},
+		{http.MethodHead, "/rooms/ylangs"},
+		{http.MethodHead, "/rooms/ylangs/"},
+		{http.MethodGet, "/rooms/ylangs?wait=1"},
+		{http.MethodGet, "/rooms/ylangs/?wait=1"},
+		{http.MethodPost, "/rooms/ylangs"},
+		{http.MethodPost, "/rooms/ylangs/"},
+		{http.MethodGet, "/rooms/ylangs/index.html"},
+		{http.MethodGet, "/rooms/ylangs/ws"},
+		{http.MethodGet, "/rooms/-invalid"},
+		{http.MethodGet, "/rooms/-invalid/"},
+	} {
+		w := call(tc.method, tc.path, "", "")
+		if w.Code != http.StatusNotFound {
+			t.Errorf("%s %s: status = %d, want 404 Not Found (Location=%q)", tc.method, tc.path, w.Code, w.Header().Get("Location"))
+		}
+		if w.Header().Get("Location") != "" {
+			t.Errorf("%s %s: unexpected redirect Location=%q", tc.method, tc.path, w.Header().Get("Location"))
+		}
+		if w.Header().Get("X-Room-Proxy-Path") != "" || strings.Contains(w.Body.String(), "Room not found!") {
+			t.Errorf("%s %s: unexpectedly hit room proxy or wait HTML: proxy=%q body=%q", tc.method, tc.path, w.Header().Get("X-Room-Proxy-Path"), w.Body.String())
 		}
 	}
 
-	// When Room PathPrefix is "/rooms", never redirect (prevent redirect loop).
+	// 6. When Room PathPrefix is "/rooms", /rooms/{room} still serves human rooms via proxyHandler.
 	samePrefixManager := New(api.New(rooms, nil, agentManager), &config.Room{PathPrefix: "/rooms"}, &config.Server{
 		Admin: config.Admin{PathPrefix: "/manage", Username: "native-admin", Password: "native-password"},
 	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -557,7 +662,33 @@ func TestRoomsRootRedirectsToHumanViewerWhenRoomPathPrefixDistinct(t *testing.T)
 		w := httptest.NewRecorder()
 		samePrefixManager.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, p, nil))
 		if w.Code != http.StatusTeapot {
-			t.Errorf("PathPrefix=/rooms GET %s: status = %d, want 418 (no redirect loop)", p, w.Code)
+			t.Errorf("PathPrefix=/rooms GET %s: status = %d, want 418", p, w.Code)
 		}
+	}
+
+	// 7. When Room PathPrefix is "/", canonical /{room}/agent/* and /{room}/json* work alongside human /{room}/ UI.
+	rootAgentManager, err := agent.NewWithOptions(rooms, agent.Options{
+		AdminPathPrefix: "/manage",
+		RoomPathPrefix:  "/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rootAgentManager.Shutdown()
+	rootPrefixManager := New(api.New(rooms, nil, rootAgentManager), &config.Room{PathPrefix: "/"}, &config.Server{
+		Admin: config.Admin{PathPrefix: "/manage", Username: "native-admin", Password: "native-password"},
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Room-Proxy-Path", r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	}), rootAgentManager)
+	wRootReq := httptest.NewRecorder()
+	rootPrefixManager.router.ServeHTTP(wRootReq, httptest.NewRequest(http.MethodPost, "https://neko.example/stable/agent/requests", strings.NewReader(`{"label":"root-bot"}`)))
+	if wRootReq.Code != http.StatusCreated || !strings.Contains(wRootReq.Body.String(), `"room_url":"https://neko.example/stable/"`) {
+		t.Fatalf("PathPrefix=/ POST /stable/agent/requests failed: %d %s", wRootReq.Code, wRootReq.Body.String())
+	}
+	wRootUI := httptest.NewRecorder()
+	rootPrefixManager.router.ServeHTTP(wRootUI, httptest.NewRequest(http.MethodGet, "/stable/", nil))
+	if wRootUI.Code != http.StatusTeapot || wRootUI.Header().Get("X-Room-Proxy-Path") != "/stable/" {
+		t.Fatalf("PathPrefix=/ GET /stable/ failed: %d %q", wRootUI.Code, wRootUI.Header().Get("X-Room-Proxy-Path"))
 	}
 }

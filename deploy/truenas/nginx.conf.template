@@ -151,6 +151,9 @@ http {
             add_header Cache-Control "no-store" always;
             proxy_pass $manager$request_uri;
         }
+        location ~ ^/room/[^/]+/(?:json(?:/.*)?|devtools/.*|agent(?:/.*)?)$ {
+            proxy_pass $manager$request_uri;
+        }
         location /room/ {
             @HSTS_HEADER@
             add_header Referrer-Policy "same-origin" always;

@@ -1021,10 +1021,10 @@ func requestPollingInstructions(roomName, label, userCode, approvalURL, roomURL,
 5. To withdraw this pending request, send DELETE %s with Authorization: Bearer %s.
 6. Every API response returns your current identity in agent_identity and X-Agent-* (and legacy X-Neko-Agent-*) headers.
 7. When "approved", capture the one-time response (it cannot be retrieved a second time). Separate disclosure from private local persistence: never put the bearer token in chat messages, logs, public docs, or git, while long-lived / multi-day or sliding-TTL tokens may be atomically saved to your own private 0600 file in your workspace (e.g. .secrets/, gitignored) for reuse across script or process restarts instead of forcing the user to re-approve, then follow the returned CDP instructions.
-8. If a human ever needs to view or interact with the browser screen (e.g. CAPTCHA, login, QR code), give them room_url (%s), NEVER the CDP endpoint (/rooms/%s/).`,
+8. If a human ever needs to view or interact with the browser screen (e.g. CAPTCHA, login, QR code), give them room_url (%s) — this canonical room URL is the exact same base URL used for your CDP connection.`,
 		roomName, displayLabel, userCode, approvalURL, userCode,
 		pollURL, pollIntervalSeconds, pollToken,
 		pollURL, pollToken,
 		pollURL, pollToken,
-		roomURL, roomName)
+		roomURL)
 }

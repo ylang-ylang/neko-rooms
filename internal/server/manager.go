@@ -62,6 +62,35 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 	router.Use(middleware.RequestLogger(&logformatter{logger}))
 	router.Use(middleware.Recoverer) // Recover from panics without crashing server
 
+	cleanRoomPrefix := ""
+	hasRoomPrefix := false
+	if roomConfig != nil && roomConfig.PathPrefix != "" {
+		hasRoomPrefix = true
+		cleanRoomPrefix = strings.TrimSuffix(path.Join("/", path.Clean(roomConfig.PathPrefix)), "/")
+	}
+	isAgentSubpath := func(rest string) bool {
+		return rest == "json" || strings.HasPrefix(rest, "json/") || strings.HasPrefix(rest, "devtools/") ||
+			rest == "agent/requests" || strings.HasPrefix(rest, "agent/requests/") ||
+			rest == "agent/me"
+	}
+	isAgentRequestPath := func(p string) bool {
+		for _, prefix := range []string{cleanRoomPrefix, "/rooms"} {
+			if prefix == "" && !hasRoomPrefix {
+				continue
+			}
+			fullPrefix := prefix + "/"
+			if !strings.HasPrefix(p, fullPrefix) {
+				continue
+			}
+			rest := strings.TrimPrefix(p, fullPrefix)
+			roomName, sub, ok := strings.Cut(rest, "/")
+			if ok && agent.IsValidRoomName(roomName) && isAgentSubpath(sub) {
+				return true
+			}
+		}
+		return false
+	}
+
 	var viewerGateway *aggregate.Gateway
 	if len(aggregation) != 0 {
 		viewerGateway = aggregation[0]
@@ -72,7 +101,7 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		router.Use(func(next http.Handler) http.Handler {
 			viewer := viewerGateway.Middleware(next)
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if auth.isAuthPath(r.URL.Path) || auth.isAPIPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/approval-adapter/") || (auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root()))) {
+				if auth.isAuthPath(r.URL.Path) || auth.isAPIPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/approval-adapter/") || isAgentRequestPath(r.URL.Path) || (auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root()))) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -221,49 +250,50 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		})
 	}
 
-	cleanRoomPrefix := ""
-	if roomConfig != nil && roomConfig.PathPrefix != "" {
-		cleanRoomPrefix = strings.TrimSuffix(path.Join("/", path.Clean(roomConfig.PathPrefix)), "/")
+	// Unify Agent Device Approval and CDP routes under the canonical human room
+	// prefix (<RoomPathPrefix>/<room>/). When RoomPathPrefix is distinct from
+	// /rooms, keep silent legacy routing ONLY for /rooms/<room>/(agent|json|devtools)...
+	// and return clean 404 Not Found for all other /rooms paths (no 302 redirect
+	// and no misleading "Room not found!" wait HTML).
+	if cleanRoomPrefix != "" && cleanRoomPrefix != "/rooms" {
+		router.HandleFunc(cleanRoomPrefix+"/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
+			if isAgentSubpath(chi.URLParam(r, "*")) {
+				agentHandler.ServeHTTP(w, r)
+				return
+			}
+			proxyHandler.ServeHTTP(w, r)
+		})
+		router.HandleFunc("/rooms/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
+			if isAgentSubpath(chi.URLParam(r, "*")) {
+				agentHandler.ServeHTTP(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		})
+		router.HandleFunc("/rooms/{roomName}", http.NotFound)
+		router.HandleFunc("/rooms/", http.NotFound)
+		router.HandleFunc("/rooms", http.NotFound)
+	} else {
+		// Reserve only CDP and Device Approval endpoints: existing room UI/signaling
+		// may also live under /rooms/ or directly at /<room>/.
+		router.HandleFunc("/rooms/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
+			if isAgentSubpath(chi.URLParam(r, "*")) {
+				agentHandler.ServeHTTP(w, r)
+				return
+			}
+			proxyHandler.ServeHTTP(w, r)
+		})
+		router.Handle("/rooms/{roomName}", proxyHandler)
+		if hasRoomPrefix && cleanRoomPrefix == "" {
+			router.HandleFunc("/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
+				if agent.IsValidRoomName(chi.URLParam(r, "roomName")) && isAgentSubpath(chi.URLParam(r, "*")) {
+					agentHandler.ServeHTTP(w, r)
+					return
+				}
+				proxyHandler.ServeHTTP(w, r)
+			})
+		}
 	}
-	tryRedirectRoomViewer := func(w http.ResponseWriter, r *http.Request) bool {
-		if cleanRoomPrefix == "" || cleanRoomPrefix == "/rooms" {
-			return false
-		}
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			return false
-		}
-		roomName := chi.URLParam(r, "roomName")
-		if !agent.IsValidRoomName(roomName) {
-			return false
-		}
-		// Never forward arbitrary query parameters (e.g. ?wait); redirect cleanly
-		// to the human room viewer path with Cache-Control: no-store.
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, cleanRoomPrefix+"/"+roomName+"/", http.StatusFound)
-		return true
-	}
-
-	// Reserve only CDP and Device Approval endpoints: existing room UI/signaling
-	// may also live under /rooms/. Keep the full wildcard for the Agent handler.
-	router.HandleFunc("/rooms/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
-		rest := chi.URLParam(r, "*")
-		if rest == "json" || strings.HasPrefix(rest, "json/") || strings.HasPrefix(rest, "devtools/") ||
-			rest == "agent/requests" || strings.HasPrefix(rest, "agent/requests/") ||
-			rest == "agent/me" {
-			agentHandler.ServeHTTP(w, r)
-			return
-		}
-		if rest == "" && tryRedirectRoomViewer(w, r) {
-			return
-		}
-		proxyHandler.ServeHTTP(w, r)
-	})
-	router.HandleFunc("/rooms/{roomName}", func(w http.ResponseWriter, r *http.Request) {
-		if tryRedirectRoomViewer(w, r) {
-			return
-		}
-		proxyHandler.ServeHTTP(w, r)
-	})
 
 	// handle all remaining paths with proxy
 	router.Handle("/*", proxyHandler)

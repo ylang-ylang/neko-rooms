@@ -102,7 +102,7 @@ func (s *Server) Init(cmd *cobra.Command) error {
 		return err
 	}
 
-	cmd.PersistentFlags().String("agent.public_url", "", "public Agent CDP prefix, e.g. https://cdp.example.test/rooms/ (otherwise infer from request headers)")
+	cmd.PersistentFlags().String("agent.public_url", "", "public Agent CDP prefix, e.g. https://cdp.example.test/room/ (otherwise infer from request headers)")
 	if err := viper.BindPFlag("agent.public_url", cmd.PersistentFlags().Lookup("agent.public_url")); err != nil {
 		return err
 	}

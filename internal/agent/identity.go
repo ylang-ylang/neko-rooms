@@ -127,7 +127,7 @@ func (m *Manager) roomBaseString(r *http.Request, room string) string {
 	if base, err := m.roomURL(r, room); err == nil {
 		return base.String()
 	}
-	return "/rooms/" + room + "/"
+	return m.roomPathPrefix + "/" + room + "/"
 }
 
 func (m *Manager) pendingRequestIdentityWithBase(base, room, requestID, label string, status requestStatus) AgentIdentity {

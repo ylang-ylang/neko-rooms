@@ -35,6 +35,7 @@ type Manager struct {
 	publicURL      *url.URL
 	adminPrefix    string
 	roomPathPrefix string
+	hasRoomPrefix  bool
 	transport      *http.Transport
 	dialer         websocket.Dialer
 }
@@ -62,6 +63,11 @@ func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manage
 }
 
 func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
+	hasRoomPrefix := opts.RoomPathPrefix != ""
+	cleanRoomPrefix := "/rooms"
+	if hasRoomPrefix {
+		cleanRoomPrefix = strings.TrimSuffix(path.Join("/", path.Clean(opts.RoomPathPrefix)), "/")
+	}
 	var base *url.URL
 	if opts.PublicURL != "" {
 		var err error
@@ -71,6 +77,10 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 		}
 		base.Path = strings.TrimRight(base.Path, "/") + "/"
 		base.RawPath = ""
+		if hasRoomPrefix && cleanRoomPrefix != "/rooms" && strings.HasSuffix(base.Path, "/rooms/") {
+			sitePrefix := strings.TrimSuffix(base.Path, "/rooms/")
+			base.Path = sitePrefix + cleanRoomPrefix + "/"
+		}
 	}
 	adapter, err := newApprovalAdapter(opts.ApprovalHubURL, opts.ApprovalHubServiceID, opts.ApprovalHubSecret, opts.ApprovalHubClient)
 	if err != nil {
@@ -81,11 +91,6 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 		rawPrefix = opts.AdminPathPrefix
 	}
 	cleanPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawPrefix)), "/")
-	rawRoomPrefix := "/"
-	if opts.RoomPathPrefix != "" {
-		rawRoomPrefix = opts.RoomPathPrefix
-	}
-	cleanRoomPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawRoomPrefix)), "/")
 	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	m := &Manager{
 		rooms:          rooms,
@@ -93,6 +98,7 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 		publicURL:      base,
 		adminPrefix:    cleanPrefix,
 		roomPathPrefix: cleanRoomPrefix,
+		hasRoomPrefix:  hasRoomPrefix,
 		transport: &http.Transport{
 			DialContext:           dial,
 			ResponseHeaderTimeout: 10 * time.Second,
@@ -704,7 +710,7 @@ func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, re
 			RequestID     string        `json:"request_id"`
 			AgentIdentity AgentIdentity `json:"agent_identity"`
 		}{
-			Error:         fmt.Sprintf("approval request is already approved; poll GET to retrieve the key and update label via PATCH /rooms/%s/agent/me", res.roomName),
+			Error:         fmt.Sprintf("approval request is already approved; poll GET to retrieve the key and update label via PATCH %s/%s/agent/me", m.roomPathPrefix, res.roomName),
 			Status:        res.status,
 			RequestID:     res.requestID,
 			AgentIdentity: identity,
@@ -751,7 +757,7 @@ func (m *Manager) handleCancelRequest(w http.ResponseWriter, r *http.Request, re
 			RequestID     string        `json:"request_id"`
 			AgentIdentity AgentIdentity `json:"agent_identity"`
 		}{
-			Error:         fmt.Sprintf("approval request is already approved; poll GET for the key or edit label via PATCH /rooms/%s/agent/me", res.roomName),
+			Error:         fmt.Sprintf("approval request is already approved; poll GET for the key or edit label via PATCH %s/%s/agent/me", m.roomPathPrefix, res.roomName),
 			Status:        res.status,
 			RequestID:     res.requestID,
 			AgentIdentity: identity,
@@ -1022,17 +1028,30 @@ func (m *Manager) roomURL(r *http.Request, room string) (*url.URL, error) {
 		if err != nil || hostURL.Host == "" || hostURL.User != nil || hostURL.Path != "" || hostURL.RawQuery != "" || hostURL.Fragment != "" {
 			return nil, errors.New("invalid public host")
 		}
-		base.Path = "/rooms/"
+		base.Path = m.roomPathPrefix + "/"
 	}
 	base.Path += room + "/"
 	return &base, nil
 }
 
-func (m *Manager) approvalURLFromRoomBase(roomBase *url.URL, room string) string {
-	sitePrefix := ""
-	if m.publicURL != nil && strings.HasSuffix(m.publicURL.Path, "/rooms/") {
-		sitePrefix = strings.TrimSuffix(m.publicURL.Path, "/rooms/")
+func (m *Manager) sitePrefixFromPublicURL() string {
+	if m.publicURL == nil {
+		return ""
 	}
+	if m.roomPathPrefix != "" {
+		suffix := m.roomPathPrefix + "/"
+		if strings.HasSuffix(m.publicURL.Path, suffix) {
+			return strings.TrimSuffix(m.publicURL.Path, suffix)
+		}
+	}
+	if strings.HasSuffix(m.publicURL.Path, "/rooms/") {
+		return strings.TrimSuffix(m.publicURL.Path, "/rooms/")
+	}
+	return strings.TrimSuffix(m.publicURL.Path, "/")
+}
+
+func (m *Manager) approvalURLFromRoomBase(roomBase *url.URL, room string) string {
+	sitePrefix := m.sitePrefixFromPublicURL()
 	u := url.URL{
 		Scheme:   roomBase.Scheme,
 		Host:     roomBase.Host,
@@ -1043,16 +1062,10 @@ func (m *Manager) approvalURLFromRoomBase(roomBase *url.URL, room string) string
 }
 
 func (m *Manager) viewerURLFromRoomBase(roomBase *url.URL, room string) string {
-	sitePrefix := ""
-	if m.publicURL != nil && strings.HasSuffix(m.publicURL.Path, "/rooms/") {
-		sitePrefix = strings.TrimSuffix(m.publicURL.Path, "/rooms/")
+	if roomBase != nil {
+		return roomBase.String()
 	}
-	u := url.URL{
-		Scheme: roomBase.Scheme,
-		Host:   roomBase.Host,
-		Path:   sitePrefix + m.roomPathPrefix + "/" + room + "/",
-	}
-	return u.String()
+	return m.roomPathPrefix + "/" + room + "/"
 }
 
 func (m *Manager) viewerURLFromCDPURL(cdpURL, room string) string {
@@ -1060,25 +1073,22 @@ func (m *Manager) viewerURLFromCDPURL(cdpURL, room string) string {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return m.roomPathPrefix + "/" + room + "/"
 	}
-	sitePrefix := ""
-	if m.publicURL != nil && strings.HasSuffix(m.publicURL.Path, "/rooms/") {
-		sitePrefix = strings.TrimSuffix(m.publicURL.Path, "/rooms/")
-	} else if suffix := "/rooms/" + room + "/"; strings.HasSuffix(parsed.Path, suffix) {
-		sitePrefix = strings.TrimSuffix(parsed.Path, suffix)
+	if m.hasRoomPrefix && m.roomPathPrefix != "/rooms" {
+		if suffix := "/rooms/" + room + "/"; strings.HasSuffix(parsed.Path, suffix) {
+			sitePrefix := strings.TrimSuffix(parsed.Path, suffix)
+			u := url.URL{
+				Scheme: parsed.Scheme,
+				Host:   parsed.Host,
+				Path:   sitePrefix + m.roomPathPrefix + "/" + room + "/",
+			}
+			return u.String()
+		}
 	}
-	u := url.URL{
-		Scheme: parsed.Scheme,
-		Host:   parsed.Host,
-		Path:   sitePrefix + m.roomPathPrefix + "/" + room + "/",
-	}
-	return u.String()
+	return parsed.String()
 }
 
 func (m *Manager) viewerURL(r *http.Request, room string) string {
-	if base, err := m.roomURL(r, room); err == nil {
-		return m.viewerURLFromRoomBase(base, room)
-	}
-	return m.roomPathPrefix + "/" + room + "/"
+	return m.roomBaseString(r, room)
 }
 
 func firstHeader(value string) string {
@@ -1090,6 +1100,9 @@ func agentPrompt(cdpURL, roomURL, token, label string, expires time.Time, ttlSec
 	if displayLabel == "" {
 		displayLabel = "(unset)"
 	}
+	if roomURL == "" {
+		roomURL = cdpURL
+	}
 	meURL := cdpURL + "agent/me"
 	newTabURL := strings.TrimRight(cdpURL, "/") + "/json/new"
 	expiryLine := fmt.Sprintf("Expires: %s (UTC) (TTL: %ds, fixed). Connections close when the key expires, is revoked, or Manager restarts.",
@@ -1099,14 +1112,13 @@ func agentPrompt(cdpURL, roomURL, token, label string, expires time.Time, ttlSec
 			expires.UTC().Format(time.RFC3339Nano), ttlSeconds, ttlSeconds)
 	}
 	return fmt.Sprintf(`Connect through CDP to the same Chromium currently displayed in this Neko room. Do not launch a browser.
-CDP URL: %s
-Human viewer URL (room_url): %s
+Room & CDP URL (room_url / cdp_url): %s
 Temporary authentication header: Authorization: Bearer %s
 Current identity label: %s
 %s
 
 Human screen viewing:
-- If a human needs to view or interact with the browser screen (for example to solve a CAPTCHA, log in, or scan a QR code), give them room_url (%s), NEVER cdp_url (%s, which is an API-only endpoint).
+- If a human needs to view or interact with the browser screen (for example to solve a CAPTCHA, log in, or scan a QR code), give them %s — this room base URL (room_url / cdp_url) is the exact same URL humans open in a browser.
 
 Identity inspection & update:
 - Inspect your active key identity: GET %s (Authorization: Bearer %s).
@@ -1131,8 +1143,8 @@ Never send raw CDP Browser.close or close the shared context or pages. Do not us
 NEVER echo, print, or paste the Bearer token or poll_token into chat messages, logs, public docs, or git.
 Private local persistence (separate from disclosure): long-lived / multi-day or sliding-TTL tokens may be atomically saved to your own private 0600 file in your workspace (e.g. .secrets/, gitignored) for reuse across script or process restarts instead of forcing the user to re-approve.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
-		cdpURL, roomURL, token, displayLabel, expiryLine,
-		roomURL, cdpURL,
+		cdpURL, token, displayLabel, expiryLine,
+		roomURL,
 		meURL, token, meURL, token,
 		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token,
 		newTabURL)
