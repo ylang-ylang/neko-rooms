@@ -28,6 +28,7 @@ import (
 const (
 	approvalAdapterDefaultServiceID = "neko"
 	approvalAdapterMaxBodyBytes     = 16384
+	approvalAdapterMaxPromptBytes   = 64 * 1024
 	approvalWebhookToleranceSeconds = 300
 	approvalEventHTTPTimeout        = 10 * time.Second
 	approvalEventMaxAttempts        = 3
@@ -59,6 +60,7 @@ type approvalAdapter struct {
 	enabled     bool
 	cfg         approvalAdapterConfig
 	now         func() time.Time
+	startedAt   time.Time
 	idempotency *idempotencyCache
 	pusher      *approvalEventPusher
 }
@@ -88,8 +90,10 @@ func newApprovalAdapter(rawURL, rawServiceID, rawSecret string, customClient *ht
 		}
 	}
 
+	nowFn := func() time.Time { return time.Now().UTC() }
 	adapter := &approvalAdapter{
-		now:         func() time.Time { return time.Now().UTC() },
+		now:         nowFn,
+		startedAt:   nowFn().Truncate(time.Second),
 		idempotency: newIdempotencyCache(approvalIdempotencyTTL, approvalIdempotencyMaxEntries),
 	}
 
@@ -865,6 +869,7 @@ func rawBodyFromContext(r *http.Request) []byte {
 // endpoints under /approval-adapter/v1 (outside Owner auth).
 func (m *Manager) MountApprovalAdapter(r chi.Router) {
 	r.Use(m.adapterAuthMiddleware)
+	r.Get("/prompt", m.handleAdapterGetPrompt)
 	r.Get("/requests", m.handleAdapterListRequests)
 	r.Post("/requests/{requestID}/approve", m.handleAdapterApproveRequest)
 	r.Post("/requests/{requestID}/deny", m.handleAdapterDenyRequest)
@@ -958,6 +963,29 @@ func (m *Manager) finishIdempotent(w http.ResponseWriter, ik idempotencyKey, sta
 	if ik.key != "" {
 		m.adapter.idempotency.put(ik, status, body, m.adapter.now())
 	}
+}
+
+func (m *Manager) handleAdapterGetPrompt(w http.ResponseWriter, r *http.Request) {
+	base, err := m.publicRoomPrefixURL(r)
+	if err != nil {
+		writeAdapterError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	requestURL := base.String() + "<room>/agent/requests"
+	prompt := serviceDevicePrompt(requestURL)
+	if prompt == "" || len(prompt) > approvalAdapterMaxPromptBytes {
+		writeAdapterError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "Agent prompt exceeds protocol limits")
+		return
+	}
+	writeAdapterJSON(w, http.StatusOK, struct {
+		OK        bool   `json:"ok"`
+		Prompt    string `json:"prompt"`
+		UpdatedAt string `json:"updated_at"`
+	}{
+		OK:        true,
+		Prompt:    prompt,
+		UpdatedAt: m.adapter.startedAt.UTC().Format(time.RFC3339),
+	})
 }
 
 func (m *Manager) handleAdapterListRequests(w http.ResponseWriter, r *http.Request) {

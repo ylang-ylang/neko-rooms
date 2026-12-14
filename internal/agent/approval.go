@@ -993,14 +993,22 @@ func (s *approvalStore) pruneLocked(now time.Time) []PendingRequestMetadata {
 	return expiredPending
 }
 
-func shortDevicePrompt(roomName, requestURL string) string {
+func buildDevicePrompt(roomName, requestURL, roomHint string) string {
 	return fmt.Sprintf(
 		"Connect to my Neko browser room %q (no key in chat):\n"+
 			"1. Run: curl -sS -X POST %s -H 'Content-Type: application/json' -d '{\"label\":\"<agent-name>: <brief-task>\"}'\n"+
-			"   Set a clear \"label\" (who you are + task). Optional: \"ttl_seconds\" (900/3600/28800/86400/604800, default 3600), \"sliding\" (true/false, default false).\n"+
+			"   %sSet a clear \"label\" (who you are + task). Optional: \"ttl_seconds\" (900/3600/28800/86400/604800, default 3600), \"sliding\" (true/false, default false).\n"+
 			"2. Send me ONLY the user_code and approval_url to approve in Neko (never put poll_token or bearer token in chat messages, logs, public docs, or git; long-lived/sliding tokens may be atomically saved to your own private 0600 file for reuse across restarts), then follow the returned instructions.",
-		roomName, requestURL,
+		roomName, requestURL, roomHint,
 	)
+}
+
+func shortDevicePrompt(roomName, requestURL string) string {
+	return buildDevicePrompt(roomName, requestURL, "")
+}
+
+func serviceDevicePrompt(requestURL string) string {
+	return buildDevicePrompt("<room>", requestURL, "Replace <room> with the target room name. ")
 }
 
 func requestPollingInstructions(roomName, label, userCode, approvalURL, roomURL, pollURL, pollToken string) string {

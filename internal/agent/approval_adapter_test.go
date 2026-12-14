@@ -1332,3 +1332,210 @@ func TestOutboundPusherShutdownCancelsRetryBackoffPromptly(t *testing.T) {
 		t.Fatalf("expected only 1 attempt before shutdown cancelled backoff, got %d", got)
 	}
 }
+
+func TestApprovalAdapterPromptEndpoint(t *testing.T) {
+	t.Run("unconfigured adapter fails closed with 404", func(t *testing.T) {
+		h := newAdapterHarness(t, "https://neko.cn.csylang.uk/room/", "", "neko", "")
+		resp, err := h.client.Get(h.server.URL + "/approval-adapter/v1/prompt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := readBody(t, resp)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 when unconfigured, got %d: %s", resp.StatusCode, raw)
+		}
+		var errResp adapterErrorResponse
+		if err := json.Unmarshal(raw, &errResp); err != nil || errResp.OK || errResp.Error != "NOT_FOUND" {
+			t.Fatalf("unexpected 404 payload: %s", raw)
+		}
+	})
+
+	t.Run("configured adapter enforces HMAC and serves canonical prompt", func(t *testing.T) {
+		secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("prompt-endpoint-test-secret-32by"))
+		hub := newFakeApprovalHub(t, secret, "neko")
+		h := newAdapterHarness(t, "https://neko.cn.csylang.uk/room/", hub.server.URL, "neko", secret)
+
+		// Missing signature -> 401.
+		resp, err := h.client.Get(h.server.URL + "/approval-adapter/v1/prompt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := readBody(t, resp)
+		if resp.StatusCode != http.StatusUnauthorized || !strings.Contains(string(raw), `"UNAUTHORIZED"`) {
+			t.Fatalf("expected 401 for missing signature, got %d: %s", resp.StatusCode, raw)
+		}
+
+		// Bad signature -> 401.
+		reqBad, err := http.NewRequest(http.MethodGet, h.server.URL+"/approval-adapter/v1/prompt", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqBad.Header.Set("webhook-id", "msg_bad_prompt")
+		reqBad.Header.Set("webhook-timestamp", strconv.FormatInt(time.Now().UTC().Unix(), 10))
+		reqBad.Header.Set("webhook-signature", "v1,aW52YWxpZC1zaWduYXR1cmU=")
+		respBad, err := h.client.Do(reqBad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawBad := readBody(t, respBad)
+		if respBad.StatusCode != http.StatusUnauthorized || !strings.Contains(string(rawBad), `"UNAUTHORIZED"`) {
+			t.Fatalf("expected 401 for bad signature, got %d: %s", respBad.StatusCode, rawBad)
+		}
+
+		// Replay window exceeded -> 401.
+		for _, offset := range []time.Duration{-305 * time.Second, 305 * time.Second} {
+			respStale := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/prompt", "", time.Now().UTC().Add(offset), "")
+			rawStale := readBody(t, respStale)
+			if respStale.StatusCode != http.StatusUnauthorized || !strings.Contains(string(rawStale), `"UNAUTHORIZED"`) {
+				t.Fatalf("expected 401 for offset %v, got %d: %s", offset, respStale.StatusCode, rawStale)
+			}
+		}
+
+		// Valid signed GET -> 200 JSON matching SealAuth v0.2.1 contract.
+		respOK := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/prompt", "", time.Now().UTC(), "")
+		rawOK := readBody(t, respOK)
+		if respOK.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", respOK.StatusCode, rawOK)
+		}
+		if !strings.Contains(respOK.Header.Get("Content-Type"), "application/json") {
+			t.Fatalf("expected application/json Content-Type, got %q", respOK.Header.Get("Content-Type"))
+		}
+		if respOK.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("expected Cache-Control: no-store, got %q", respOK.Header.Get("Cache-Control"))
+		}
+
+		var payload struct {
+			OK        bool   `json:"ok"`
+			Prompt    string `json:"prompt"`
+			UpdatedAt string `json:"updated_at"`
+		}
+		if err := json.Unmarshal(rawOK, &payload); err != nil {
+			t.Fatalf("decode prompt response: %v (%s)", err, rawOK)
+		}
+		if !payload.OK {
+			t.Fatalf("expected ok=true, got %s", rawOK)
+		}
+		if payload.Prompt == "" {
+			t.Fatal("expected non-empty prompt")
+		}
+		if len(payload.Prompt) > approvalAdapterMaxPromptBytes {
+			t.Fatalf("prompt length %d exceeds 64 KiB limit", len(payload.Prompt))
+		}
+		if !strings.HasSuffix(payload.UpdatedAt, "Z") {
+			t.Fatalf("expected UTC RFC3339 updated_at ending in Z, got %q", payload.UpdatedAt)
+		}
+		if _, err := time.Parse(time.RFC3339, payload.UpdatedAt); err != nil {
+			t.Fatalf("expected RFC3339 updated_at, got %q: %v", payload.UpdatedAt, err)
+		}
+
+		for _, needle := range []string{
+			`Connect to my Neko browser room "<room>" (no key in chat):`,
+			"https://neko.cn.csylang.uk/room/<room>/agent/requests",
+			"Replace <room> with the target room name.",
+			`{"label":"<agent-name>: <brief-task>"}`,
+			"private 0600 file",
+		} {
+			if !strings.Contains(payload.Prompt, needle) {
+				t.Fatalf("adapter prompt missing %q:\n%s", needle, payload.Prompt)
+			}
+		}
+		for _, forbidden := range []string{
+			"%3Croom%3E",
+			"/rooms/",
+			"whsec_",
+			secret,
+			"Authorization: Bearer",
+		} {
+			if strings.Contains(payload.Prompt, forbidden) {
+				t.Fatalf("adapter prompt must not contain %q:\n%s", forbidden, payload.Prompt)
+			}
+		}
+
+		// Verify alignment with per-room web UI prompt (/manage/api/agent/rooms/stable/prompt).
+		webResp, err := h.client.Get(h.server.URL + "/manage/api/agent/rooms/stable/prompt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		webRaw := readBody(t, webResp)
+		if webResp.StatusCode != http.StatusOK {
+			t.Fatalf("web UI prompt failed: %d %s", webResp.StatusCode, webRaw)
+		}
+		var webPayload struct {
+			Prompt string `json:"prompt"`
+		}
+		if err := json.Unmarshal(webRaw, &webPayload); err != nil {
+			t.Fatalf("decode web prompt: %v", err)
+		}
+		expectedFromWeb := strings.ReplaceAll(webPayload.Prompt, `"stable"`, `"<room>"`)
+		expectedFromWeb = strings.ReplaceAll(expectedFromWeb, "/room/stable/", "/room/<room>/")
+		expectedFromWeb = strings.Replace(expectedFromWeb, `   Set a clear "label"`, `   Replace <room> with the target room name. Set a clear "label"`, 1)
+		if payload.Prompt != expectedFromWeb {
+			t.Fatalf("adapter prompt drifted from web UI prompt:\n--- adapter ---\n%s\n--- expected ---\n%s", payload.Prompt, expectedFromWeb)
+		}
+
+		// Repeated call returns stable updated_at.
+		respOK2 := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/prompt", "", time.Now().UTC(), "")
+		rawOK2 := readBody(t, respOK2)
+		var payload2 struct {
+			UpdatedAt string `json:"updated_at"`
+		}
+		if err := json.Unmarshal(rawOK2, &payload2); err != nil {
+			t.Fatal(err)
+		}
+		if payload2.UpdatedAt != payload.UpdatedAt {
+			t.Fatalf("expected stable updated_at across calls, got %q then %q", payload.UpdatedAt, payload2.UpdatedAt)
+		}
+
+		// Non-GET method -> 405 METHOD_NOT_ALLOWED.
+		respPost := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/prompt", "{}", time.Now().UTC(), "")
+		rawPost := readBody(t, respPost)
+		if respPost.StatusCode != http.StatusMethodNotAllowed || !strings.Contains(string(rawPost), `"METHOD_NOT_ALLOWED"`) {
+			t.Fatalf("expected 405 METHOD_NOT_ALLOWED for POST, got %d: %s", respPost.StatusCode, rawPost)
+		}
+	})
+
+	t.Run("derives room prefix from forwarded headers when public URL is unset", func(t *testing.T) {
+		secretBytes := []byte("prompt-forwarded-fallback-secret")
+		secret := "whsec_" + base64.StdEncoding.EncodeToString(secretBytes)
+		rooms := &fakeRooms{entries: map[string]types.RoomEntry{}}
+		mgr, err := NewWithOptions(rooms, Options{
+			RoomPathPrefix:       "/room/",
+			AdminPathPrefix:      "/manage",
+			ApprovalHubURL:       "https://hub.example.test",
+			ApprovalHubServiceID: "neko",
+			ApprovalHubSecret:    secret,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Shutdown()
+
+		router := chi.NewRouter()
+		router.Route("/approval-adapter/v1", mgr.MountApprovalAdapter)
+
+		req := httptest.NewRequest(http.MethodGet, "http://internal:8080/approval-adapter/v1/prompt", nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		req.Header.Set("X-Forwarded-Host", "neko.proxy.example")
+		id := "msg_fwd_prompt"
+		ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		req.Header.Set("webhook-id", id)
+		req.Header.Set("webhook-timestamp", ts)
+		req.Header.Set("webhook-signature", signWebhookPayload(secretBytes, id, ts, nil))
+
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d: %s", w.Code, w.Body.String())
+		}
+		var payload struct {
+			OK     bool   `json:"ok"`
+			Prompt string `json:"prompt"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode prompt response: %v (%s)", err, w.Body.String())
+		}
+		if !payload.OK || !strings.Contains(payload.Prompt, "https://neko.proxy.example/room/<room>/agent/requests") {
+			t.Fatalf("expected forwarded canonical URL in prompt, got: %+v", payload)
+		}
+	})
+}

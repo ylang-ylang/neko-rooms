@@ -403,6 +403,12 @@ func TestApprovalAdapterRoutingAndAuthIsolation(t *testing.T) {
 		if !strings.Contains(w.Header().Get("Content-Type"), "application/json") || !strings.Contains(w.Body.String(), `"NOT_FOUND"`) {
 			t.Fatalf("expected JSON NOT_FOUND from manager (not proxy), got ct=%q body=%s", w.Header().Get("Content-Type"), w.Body.String())
 		}
+
+		wPrompt := httptest.NewRecorder()
+		manager.router.ServeHTTP(wPrompt, httptest.NewRequest(http.MethodGet, "/approval-adapter/v1/prompt", nil))
+		if wPrompt.Code != http.StatusNotFound || !strings.Contains(wPrompt.Body.String(), `"NOT_FOUND"`) {
+			t.Fatalf("expected JSON 404 for /approval-adapter/v1/prompt when unconfigured, got %d: %s", wPrompt.Code, wPrompt.Body.String())
+		}
 		if authCalls.Load() != 0 {
 			t.Fatal("approval adapter route must not invoke native proxy auth")
 		}
@@ -451,6 +457,29 @@ func TestApprovalAdapterRoutingAndAuthIsolation(t *testing.T) {
 		manager.router.ServeHTTP(wSigned, req)
 		if wSigned.Code != http.StatusOK || !strings.Contains(wSigned.Body.String(), `"requests":[]`) {
 			t.Fatalf("expected 200 OK for signed request, got %d: %s", wSigned.Code, wSigned.Body.String())
+		}
+
+		// Unsigned /approval-adapter/v1/prompt -> 401 JSON.
+		wPromptUnsigned := httptest.NewRecorder()
+		manager.router.ServeHTTP(wPromptUnsigned, httptest.NewRequest(http.MethodGet, "/approval-adapter/v1/prompt", nil))
+		if wPromptUnsigned.Code != http.StatusUnauthorized || !strings.Contains(wPromptUnsigned.Body.String(), `"UNAUTHORIZED"`) {
+			t.Fatalf("expected 401 UNAUTHORIZED for unsigned prompt request, got %d: %s", wPromptUnsigned.Code, wPromptUnsigned.Body.String())
+		}
+
+		// Properly signed GET /approval-adapter/v1/prompt -> 200 JSON without owner session cookie.
+		promptReq := httptest.NewRequest(http.MethodGet, "/approval-adapter/v1/prompt", nil)
+		promptID := "msg_server_prompt_test"
+		promptTS := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+		promptMAC := hmac.New(sha256.New, secretBytes)
+		promptMAC.Write([]byte(promptID + "." + promptTS + "."))
+		promptReq.Header.Set("webhook-id", promptID)
+		promptReq.Header.Set("webhook-timestamp", promptTS)
+		promptReq.Header.Set("webhook-signature", "v1,"+base64.StdEncoding.EncodeToString(promptMAC.Sum(nil)))
+
+		wPromptSigned := httptest.NewRecorder()
+		manager.router.ServeHTTP(wPromptSigned, promptReq)
+		if wPromptSigned.Code != http.StatusOK || !strings.Contains(wPromptSigned.Body.String(), `"ok":true`) || !strings.Contains(wPromptSigned.Body.String(), `"updated_at"`) {
+			t.Fatalf("expected 200 OK for signed prompt request, got %d: %s", wPromptSigned.Code, wPromptSigned.Body.String())
 		}
 	})
 }

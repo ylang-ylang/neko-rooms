@@ -988,50 +988,58 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	json.NewEncoder(w).Encode(value)
 }
 
-func (m *Manager) roomURL(r *http.Request, room string) (*url.URL, error) {
+func (m *Manager) publicRoomPrefixURL(r *http.Request) (*url.URL, error) {
 	var base url.URL
 	if m.publicURL != nil {
 		base = *m.publicURL
-	} else {
-		if r == nil {
-			return nil, errors.New("public URL is unavailable without request context")
+		return &base, nil
+	}
+	if r == nil {
+		return nil, errors.New("public URL is unavailable without request context")
+	}
+	base.Scheme = "http"
+	if r.TLS != nil {
+		base.Scheme = "https"
+	}
+	base.Host = r.Host
+	// Use the first forwarded value, matching the outermost public proxy.
+	for _, field := range strings.Split(strings.Split(r.Header.Get("Forwarded"), ",")[0], ";") {
+		key, value, ok := strings.Cut(strings.TrimSpace(field), "=")
+		if !ok {
+			continue
 		}
-		base.Scheme = "http"
-		if r.TLS != nil {
-			base.Scheme = "https"
+		value = strings.Trim(value, `"`)
+		switch strings.ToLower(key) {
+		case "proto":
+			base.Scheme = value
+		case "host":
+			base.Host = value
 		}
-		base.Host = r.Host
-		// Use the first forwarded value, matching the outermost public proxy.
-		for _, field := range strings.Split(strings.Split(r.Header.Get("Forwarded"), ",")[0], ";") {
-			key, value, ok := strings.Cut(strings.TrimSpace(field), "=")
-			if !ok {
-				continue
-			}
-			value = strings.Trim(value, `"`)
-			switch strings.ToLower(key) {
-			case "proto":
-				base.Scheme = value
-			case "host":
-				base.Host = value
-			}
-		}
-		if proto := firstHeader(r.Header.Get("X-Forwarded-Proto")); proto != "" {
-			base.Scheme = proto
-		}
-		if host := firstHeader(r.Header.Get("X-Forwarded-Host")); host != "" {
-			base.Host = host
-		}
-		if base.Scheme != "http" && base.Scheme != "https" {
-			return nil, errors.New("invalid forwarded public scheme")
-		}
-		hostURL, err := url.Parse(base.Scheme + "://" + base.Host)
-		if err != nil || hostURL.Host == "" || hostURL.User != nil || hostURL.Path != "" || hostURL.RawQuery != "" || hostURL.Fragment != "" {
-			return nil, errors.New("invalid public host")
-		}
-		base.Path = m.roomPathPrefix + "/"
+	}
+	if proto := firstHeader(r.Header.Get("X-Forwarded-Proto")); proto != "" {
+		base.Scheme = proto
+	}
+	if host := firstHeader(r.Header.Get("X-Forwarded-Host")); host != "" {
+		base.Host = host
+	}
+	if base.Scheme != "http" && base.Scheme != "https" {
+		return nil, errors.New("invalid forwarded public scheme")
+	}
+	hostURL, err := url.Parse(base.Scheme + "://" + base.Host)
+	if err != nil || hostURL.Host == "" || hostURL.User != nil || hostURL.Path != "" || hostURL.RawQuery != "" || hostURL.Fragment != "" {
+		return nil, errors.New("invalid public host")
+	}
+	base.Path = m.roomPathPrefix + "/"
+	return &base, nil
+}
+
+func (m *Manager) roomURL(r *http.Request, room string) (*url.URL, error) {
+	base, err := m.publicRoomPrefixURL(r)
+	if err != nil {
+		return nil, err
 	}
 	base.Path += room + "/"
-	return &base, nil
+	return base, nil
 }
 
 func (m *Manager) sitePrefixFromPublicURL() string {
