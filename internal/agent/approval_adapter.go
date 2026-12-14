@@ -1050,23 +1050,27 @@ func (m *Manager) handleAdapterApproveRequest(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	resolveCDPURL := func(roomName, storedRoomBaseURL string) (string, error) {
+	resolveURLs := func(roomName, storedRoomBaseURL string) (string, string, error) {
+		var cdpURL string
 		if m.publicURL != nil {
-			base, err := m.roomURL(nil, roomName)
-			if err == nil {
-				return base.String(), nil
+			if base, err := m.roomURL(nil, roomName); err == nil {
+				cdpURL = base.String()
 			}
 		}
-		if storedRoomBaseURL != "" {
-			return storedRoomBaseURL, nil
+		if cdpURL == "" && storedRoomBaseURL != "" {
+			cdpURL = storedRoomBaseURL
 		}
-		if base, err := m.roomURL(r, roomName); err == nil {
-			return base.String(), nil
+		if cdpURL == "" {
+			if base, err := m.roomURL(r, roomName); err == nil {
+				cdpURL = base.String()
+			} else {
+				cdpURL = "/rooms/" + roomName + "/"
+			}
 		}
-		return "/rooms/" + roomName + "/", nil
+		return cdpURL, m.viewerURLFromCDPURL(cdpURL, roomName), nil
 	}
 
-	metadata, err := m.approvals.approveByID(requestID, m.registry, "", ttlOverride, slidingOverride, resolveCDPURL)
+	metadata, err := m.approvals.approveByID(requestID, m.registry, "", ttlOverride, slidingOverride, resolveURLs)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):

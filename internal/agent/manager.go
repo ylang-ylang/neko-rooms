@@ -28,19 +28,21 @@ type roomLookup interface {
 }
 
 type Manager struct {
-	rooms       roomLookup
-	registry    *registry
-	approvals   *approvalStore
-	adapter     *approvalAdapter
-	publicURL   *url.URL
-	adminPrefix string
-	transport   *http.Transport
-	dialer      websocket.Dialer
+	rooms          roomLookup
+	registry       *registry
+	approvals      *approvalStore
+	adapter        *approvalAdapter
+	publicURL      *url.URL
+	adminPrefix    string
+	roomPathPrefix string
+	transport      *http.Transport
+	dialer         websocket.Dialer
 }
 
 type Options struct {
 	PublicURL            string
 	AdminPathPrefix      string
+	RoomPathPrefix       string
 	KeyStorePath         string
 	ApprovalHubURL       string
 	ApprovalHubServiceID string
@@ -79,12 +81,18 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 		rawPrefix = opts.AdminPathPrefix
 	}
 	cleanPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawPrefix)), "/")
+	rawRoomPrefix := "/"
+	if opts.RoomPathPrefix != "" {
+		rawRoomPrefix = opts.RoomPathPrefix
+	}
+	cleanRoomPrefix := strings.TrimSuffix(path.Join("/", path.Clean(rawRoomPrefix)), "/")
 	dial := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	m := &Manager{
-		rooms:       rooms,
-		adapter:     adapter,
-		publicURL:   base,
-		adminPrefix: cleanPrefix,
+		rooms:          rooms,
+		adapter:        adapter,
+		publicURL:      base,
+		adminPrefix:    cleanPrefix,
+		roomPathPrefix: cleanRoomPrefix,
 		transport: &http.Transport{
 			DialContext:           dial,
 			ResponseHeaderTimeout: 10 * time.Second,
@@ -157,12 +165,15 @@ func (m *Manager) getPrompt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestURL := base.String() + "agent/requests"
+	roomViewerURL := m.viewerURLFromRoomBase(base, room)
 	writeJSON(w, http.StatusOK, struct {
 		RoomName   string `json:"room_name"`
+		RoomURL    string `json:"room_url"`
 		RequestURL string `json:"request_url"`
 		Prompt     string `json:"prompt"`
 	}{
 		RoomName:   room,
+		RoomURL:    roomViewerURL,
 		RequestURL: requestURL,
 		Prompt:     shortDevicePrompt(room, requestURL),
 	})
@@ -288,7 +299,8 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestID := chi.URLParam(r, "requestID")
-	metadata, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), m.registry)
+	roomViewerURL := m.viewerURLFromRoomBase(base, room)
+	metadata, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), roomViewerURL, m.registry)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -395,6 +407,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	approvalLink := m.approvalURLFromRoomBase(base, room)
+	roomViewerURL := m.viewerURLFromRoomBase(base, room)
 	meta, pollToken, retryAfter, err := m.approvals.createWithURLs(room, label, requestedTTL, requestedSliding, base.String(), approvalLink)
 	if err != nil {
 		if errors.Is(err, errTooManyRequests) {
@@ -413,6 +426,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		RequestID           string        `json:"request_id"`
 		UserCode            string        `json:"user_code"`
 		Label               string        `json:"label"`
+		RoomURL             string        `json:"room_url"`
 		ApprovalURL         string        `json:"approval_url"`
 		PollToken           string        `json:"poll_token"`
 		PollURL             string        `json:"poll_url"`
@@ -426,6 +440,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		RequestID:           meta.RequestID,
 		UserCode:            meta.UserCode,
 		Label:               meta.Label,
+		RoomURL:             roomViewerURL,
 		ApprovalURL:         approvalLink,
 		PollToken:           pollToken,
 		PollURL:             pollURL,
@@ -433,7 +448,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		RequestedTTLSeconds: meta.RequestedTTLSeconds,
 		RequestedSliding:    meta.RequestedSliding,
 		ExpiresAt:           meta.ExpiresAt,
-		Instructions:        requestPollingInstructions(room, meta.Label, meta.UserCode, approvalLink, pollURL, pollToken),
+		Instructions:        requestPollingInstructions(room, meta.Label, meta.UserCode, approvalLink, roomViewerURL, pollURL, pollToken),
 		AgentIdentity:       identity,
 	})
 }
@@ -475,6 +490,7 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 			RequestID           string        `json:"request_id"`
 			UserCode            string        `json:"user_code"`
 			Label               string        `json:"label"`
+			RoomURL             string        `json:"room_url"`
 			RequestedTTLSeconds int           `json:"requested_ttl_seconds"`
 			RequestedSliding    bool          `json:"requested_sliding"`
 			ExpiresAt           time.Time     `json:"expires_at"`
@@ -485,6 +501,7 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 			RequestID:           res.requestID,
 			UserCode:            res.userCode,
 			Label:               res.label,
+			RoomURL:             m.viewerURL(r, res.roomName),
 			RequestedTTLSeconds: res.requestedTTLSeconds,
 			RequestedSliding:    res.requestedSliding,
 			ExpiresAt:           res.expiresAt,
@@ -508,6 +525,10 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 		if base == "" {
 			base = m.roomBaseString(r, res.roomName)
 		}
+		roomViewerURL := res.roomURL
+		if roomViewerURL == "" {
+			roomViewerURL = m.viewerURLFromCDPURL(base, res.roomName)
+		}
 		identity := m.activeKeyIdentityWithBase(base, res.roomName, res.keyID, res.label)
 		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusOK, struct {
@@ -515,6 +536,7 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 			RequestID     string        `json:"request_id"`
 			KeyID         string        `json:"key_id"`
 			RoomName      string        `json:"room_name"`
+			RoomURL       string        `json:"room_url"`
 			Label         string        `json:"label"`
 			CDPURL        string        `json:"cdp_url"`
 			Token         string        `json:"token"`
@@ -528,6 +550,7 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 			RequestID:     res.requestID,
 			KeyID:         res.keyID,
 			RoomName:      res.roomName,
+			RoomURL:       roomViewerURL,
 			Label:         res.label,
 			CDPURL:        res.cdpURL,
 			Token:         res.token,
@@ -650,6 +673,7 @@ func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, re
 			RequestID           string        `json:"request_id"`
 			UserCode            string        `json:"user_code"`
 			Label               string        `json:"label"`
+			RoomURL             string        `json:"room_url"`
 			RequestedTTLSeconds int           `json:"requested_ttl_seconds"`
 			RequestedSliding    bool          `json:"requested_sliding"`
 			ExpiresAt           time.Time     `json:"expires_at"`
@@ -660,6 +684,7 @@ func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, re
 			RequestID:           res.requestID,
 			UserCode:            res.userCode,
 			Label:               res.label,
+			RoomURL:             m.viewerURL(r, res.roomName),
 			RequestedTTLSeconds: res.requestedTTLSeconds,
 			RequestedSliding:    res.requestedSliding,
 			ExpiresAt:           res.expiresAt,
@@ -830,6 +855,7 @@ func (m *Manager) handleAgentMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, struct {
 		KeyID         string        `json:"key_id"`
 		RoomName      string        `json:"room_name"`
+		RoomURL       string        `json:"room_url"`
 		Label         string        `json:"label"`
 		ExpiresAt     time.Time     `json:"expires_at"`
 		TTLSeconds    int           `json:"ttl_seconds"`
@@ -838,6 +864,7 @@ func (m *Manager) handleAgentMe(w http.ResponseWriter, r *http.Request) {
 	}{
 		KeyID:         meta.KeyID,
 		RoomName:      meta.RoomName,
+		RoomURL:       m.viewerURL(r, meta.RoomName),
 		Label:         meta.Label,
 		ExpiresAt:     meta.ExpiresAt,
 		TTLSeconds:    meta.TTLSeconds,
@@ -1015,11 +1042,50 @@ func (m *Manager) approvalURLFromRoomBase(roomBase *url.URL, room string) string
 	return u.String()
 }
 
+func (m *Manager) viewerURLFromRoomBase(roomBase *url.URL, room string) string {
+	sitePrefix := ""
+	if m.publicURL != nil && strings.HasSuffix(m.publicURL.Path, "/rooms/") {
+		sitePrefix = strings.TrimSuffix(m.publicURL.Path, "/rooms/")
+	}
+	u := url.URL{
+		Scheme: roomBase.Scheme,
+		Host:   roomBase.Host,
+		Path:   sitePrefix + m.roomPathPrefix + "/" + room + "/",
+	}
+	return u.String()
+}
+
+func (m *Manager) viewerURLFromCDPURL(cdpURL, room string) string {
+	parsed, err := url.Parse(cdpURL)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return m.roomPathPrefix + "/" + room + "/"
+	}
+	sitePrefix := ""
+	if m.publicURL != nil && strings.HasSuffix(m.publicURL.Path, "/rooms/") {
+		sitePrefix = strings.TrimSuffix(m.publicURL.Path, "/rooms/")
+	} else if suffix := "/rooms/" + room + "/"; strings.HasSuffix(parsed.Path, suffix) {
+		sitePrefix = strings.TrimSuffix(parsed.Path, suffix)
+	}
+	u := url.URL{
+		Scheme: parsed.Scheme,
+		Host:   parsed.Host,
+		Path:   sitePrefix + m.roomPathPrefix + "/" + room + "/",
+	}
+	return u.String()
+}
+
+func (m *Manager) viewerURL(r *http.Request, room string) string {
+	if base, err := m.roomURL(r, room); err == nil {
+		return m.viewerURLFromRoomBase(base, room)
+	}
+	return m.roomPathPrefix + "/" + room + "/"
+}
+
 func firstHeader(value string) string {
 	return strings.TrimSpace(strings.Split(value, ",")[0])
 }
 
-func agentPrompt(cdpURL, token, label string, expires time.Time, ttlSeconds int, sliding bool) string {
+func agentPrompt(cdpURL, roomURL, token, label string, expires time.Time, ttlSeconds int, sliding bool) string {
 	displayLabel := label
 	if displayLabel == "" {
 		displayLabel = "(unset)"
@@ -1034,9 +1100,13 @@ func agentPrompt(cdpURL, token, label string, expires time.Time, ttlSeconds int,
 	}
 	return fmt.Sprintf(`Connect through CDP to the same Chromium currently displayed in this Neko room. Do not launch a browser.
 CDP URL: %s
+Human viewer URL (room_url): %s
 Temporary authentication header: Authorization: Bearer %s
 Current identity label: %s
 %s
+
+Human screen viewing:
+- If a human needs to view or interact with the browser screen (for example to solve a CAPTCHA, log in, or scan a QR code), give them room_url (%s), NEVER cdp_url (%s, which is an API-only endpoint).
 
 Identity inspection & update:
 - Inspect your active key identity: GET %s (Authorization: Bearer %s).
@@ -1061,7 +1131,8 @@ Never send raw CDP Browser.close or close the shared context or pages. Do not us
 NEVER echo, print, or paste the Bearer token or poll_token into chat messages, logs, public docs, or git.
 Private local persistence (separate from disclosure): long-lived / multi-day or sliding-TTL tokens may be atomically saved to your own private 0600 file in your workspace (e.g. .secrets/, gitignored) for reuse across script or process restarts instead of forcing the user to re-approve.
 Do not request Neko login passwords, Manager credentials, or long-lived Basic credentials. Use only this temporary Bearer key.`,
-		cdpURL, token, displayLabel, expiryLine,
+		cdpURL, roomURL, token, displayLabel, expiryLine,
+		roomURL, cdpURL,
 		meURL, token, meURL, token,
 		cdpURL, "Bearer "+token, cdpURL, "Bearer "+token,
 		newTabURL)

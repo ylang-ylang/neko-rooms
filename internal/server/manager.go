@@ -19,6 +19,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/m1k1o/neko-rooms/internal/agent"
 	"github.com/m1k1o/neko-rooms/internal/aggregate"
 	"github.com/m1k1o/neko-rooms/internal/config"
 	"github.com/m1k1o/neko-rooms/internal/types"
@@ -220,6 +221,28 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		})
 	}
 
+	cleanRoomPrefix := ""
+	if roomConfig != nil && roomConfig.PathPrefix != "" {
+		cleanRoomPrefix = strings.TrimSuffix(path.Join("/", path.Clean(roomConfig.PathPrefix)), "/")
+	}
+	tryRedirectRoomViewer := func(w http.ResponseWriter, r *http.Request) bool {
+		if cleanRoomPrefix == "" || cleanRoomPrefix == "/rooms" {
+			return false
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			return false
+		}
+		roomName := chi.URLParam(r, "roomName")
+		if !agent.IsValidRoomName(roomName) {
+			return false
+		}
+		// Never forward arbitrary query parameters (e.g. ?wait); redirect cleanly
+		// to the human room viewer path with Cache-Control: no-store.
+		w.Header().Set("Cache-Control", "no-store")
+		http.Redirect(w, r, cleanRoomPrefix+"/"+roomName+"/", http.StatusFound)
+		return true
+	}
+
 	// Reserve only CDP and Device Approval endpoints: existing room UI/signaling
 	// may also live under /rooms/. Keep the full wildcard for the Agent handler.
 	router.HandleFunc("/rooms/{roomName}/*", func(w http.ResponseWriter, r *http.Request) {
@@ -230,9 +253,17 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 			agentHandler.ServeHTTP(w, r)
 			return
 		}
+		if rest == "" && tryRedirectRoomViewer(w, r) {
+			return
+		}
 		proxyHandler.ServeHTTP(w, r)
 	})
-	router.Handle("/rooms/{roomName}", proxyHandler)
+	router.HandleFunc("/rooms/{roomName}", func(w http.ResponseWriter, r *http.Request) {
+		if tryRedirectRoomViewer(w, r) {
+			return
+		}
+		proxyHandler.ServeHTTP(w, r)
+	})
 
 	// handle all remaining paths with proxy
 	router.Handle("/*", proxyHandler)

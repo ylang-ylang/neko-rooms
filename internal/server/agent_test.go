@@ -454,3 +454,110 @@ func TestApprovalAdapterRoutingAndAuthIsolation(t *testing.T) {
 		}
 	})
 }
+
+func TestRoomsRootRedirectsToHumanViewerWhenRoomPathPrefixDistinct(t *testing.T) {
+	rooms := agentTestRooms{}
+	agentManager, err := agent.NewWithOptions(rooms, agent.Options{
+		PublicURL:       "https://neko.cn.csylang.uk/rooms/",
+		AdminPathPrefix: "/manage",
+		RoomPathPrefix:  "/room/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentManager.Shutdown()
+
+	manager := New(api.New(rooms, nil, agentManager), &config.Room{PathPrefix: "/room"}, &config.Server{
+		Admin: config.Admin{PathPrefix: "/manage", Username: "native-admin", Password: "native-password"},
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Room-Proxy-Path", r.URL.Path)
+		w.WriteHeader(http.StatusTeapot)
+	}), agentManager)
+
+	// GET and HEAD on /rooms/{room} and /rooms/{room}/ redirect cleanly to /room/{room}/ without query forwarding.
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodGet, "/rooms/ylangs", "/room/ylangs/"},
+		{http.MethodGet, "/rooms/ylangs/", "/room/ylangs/"},
+		{http.MethodHead, "/rooms/ylangs", "/room/ylangs/"},
+		{http.MethodHead, "/rooms/ylangs/", "/room/ylangs/"},
+		{http.MethodGet, "/rooms/ylangs?wait=1&foo=bar", "/room/ylangs/"},
+		{http.MethodGet, "/rooms/my.room-1/", "/room/my.room-1/"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("Cookie", "neko_admin_session=secret")
+		w := httptest.NewRecorder()
+		manager.router.ServeHTTP(w, req)
+		if w.Code != http.StatusFound {
+			t.Errorf("%s %s: status = %d, want 302", tc.method, tc.path, w.Code)
+			continue
+		}
+		if got := w.Header().Get("Location"); got != tc.want {
+			t.Errorf("%s %s: Location = %q, want %q", tc.method, tc.path, got, tc.want)
+		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s %s: Cache-Control = %q, want no-store", tc.method, tc.path, got)
+		}
+		if w.Header().Get("X-Room-Proxy-Path") != "" {
+			t.Errorf("%s %s: unexpectedly hit proxy handler", tc.method, tc.path)
+		}
+		if w.Header().Get("Set-Cookie") != "" || strings.Contains(w.Body.String(), "secret") {
+			t.Errorf("%s %s: leaked cookie/secret in redirect response", tc.method, tc.path)
+		}
+	}
+
+	// Non-GET/HEAD, invalid room names, and non-root subpaths do NOT redirect.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/rooms/ylangs"},
+		{http.MethodPost, "/rooms/ylangs/"},
+		{http.MethodGet, "/rooms/-invalid"},
+		{http.MethodGet, "/rooms/-invalid/"},
+		{http.MethodGet, "/rooms/.invalid"},
+		{http.MethodGet, "/rooms/ylangs/index.html"},
+		{http.MethodGet, "/rooms/ylangs/ws"},
+	} {
+		w := httptest.NewRecorder()
+		manager.router.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+		if w.Code != http.StatusTeapot {
+			t.Errorf("%s %s: status = %d, want 418 proxy fallback", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// Agent & CDP routes under /rooms/{room}/ remain completely unaffected.
+	wCreate := httptest.NewRecorder()
+	manager.router.ServeHTTP(wCreate, httptest.NewRequest(http.MethodPost, "/rooms/stable/agent/requests", strings.NewReader(`{"label":"bot"}`)))
+	if wCreate.Code != http.StatusCreated || !strings.Contains(wCreate.Body.String(), `"room_url":"https://neko.cn.csylang.uk/room/stable/"`) {
+		t.Fatalf("POST /rooms/stable/agent/requests affected by redirect: %d %s", wCreate.Code, wCreate.Body.String())
+	}
+	for _, agentPath := range []string{
+		"/rooms/stable/agent/me",
+		"/rooms/stable/json/version",
+		"/rooms/stable/devtools/browser/abc",
+	} {
+		w := httptest.NewRecorder()
+		manager.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, agentPath, nil))
+		if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Errorf("GET %s affected by redirect: status=%d auth=%q", agentPath, w.Code, w.Header().Get("WWW-Authenticate"))
+		}
+	}
+
+	// When Room PathPrefix is "/rooms", never redirect (prevent redirect loop).
+	samePrefixManager := New(api.New(rooms, nil, agentManager), &config.Room{PathPrefix: "/rooms"}, &config.Server{
+		Admin: config.Admin{PathPrefix: "/manage", Username: "native-admin", Password: "native-password"},
+	}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTeapot)
+	}), agentManager)
+	for _, p := range []string{"/rooms/stable", "/rooms/stable/"} {
+		w := httptest.NewRecorder()
+		samePrefixManager.router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, p, nil))
+		if w.Code != http.StatusTeapot {
+			t.Errorf("PathPrefix=/rooms GET %s: status = %d, want 418 (no redirect loop)", p, w.Code)
+		}
+	}
+}

@@ -110,3 +110,74 @@ func TestApprovalURLMatchesPublicPrefixAndAdminPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestViewerRoomURLMatchesPublicPrefixAndRoomPathPrefix(t *testing.T) {
+	for _, test := range []struct {
+		name, configured, roomPrefix, proto, host, room, want string
+	}{
+		{
+			name: "truenas production /room/ prefix with configured public_url",
+			configured: "https://neko.cn.csylang.uk/rooms/", roomPrefix: "/room/", room: "ylangs",
+			want: "https://neko.cn.csylang.uk/room/ylangs/",
+		},
+		{
+			name: "forwarded https with /room",
+			roomPrefix: "/room", proto: "https", host: "neko.cn.csylang.uk", room: "work",
+			want: "https://neko.cn.csylang.uk/room/work/",
+		},
+		{
+			name: "lan http with /room/",
+			roomPrefix: "/room/", proto: "http", host: "192.168.202.11:22222", room: "work",
+			want: "http://192.168.202.11:22222/room/work/",
+		},
+		{
+			name: "root room path prefix",
+			roomPrefix: "/", proto: "https", host: "neko.example", room: "stable",
+			want: "https://neko.example/stable/",
+		},
+		{
+			name: "configured proxy prefix with /room",
+			configured: "https://cdp.example.test/cdp/rooms", roomPrefix: "/room", room: "my.room-1",
+			want: "https://cdp.example.test/cdp/room/my.room-1/",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager, err := NewWithOptions(nil, Options{
+				PublicURL:       test.configured,
+				AdminPathPrefix: "/manage",
+				RoomPathPrefix:  test.roomPrefix,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer manager.Shutdown()
+			r := httptest.NewRequest("POST", "http://internal.example/rooms/"+test.room+"/agent/requests", nil)
+			if test.proto != "" {
+				r.Header.Set("X-Forwarded-Proto", test.proto)
+			}
+			if test.host != "" {
+				r.Header.Set("X-Forwarded-Host", test.host)
+			}
+			base, err := manager.roomURL(r, test.room)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := manager.viewerURLFromRoomBase(base, test.room); got != test.want {
+				t.Fatalf("viewerURLFromRoomBase = %q, want %q", got, test.want)
+			}
+			if got := manager.viewerURLFromCDPURL(base.String(), test.room); got != test.want {
+				t.Fatalf("viewerURLFromCDPURL = %q, want %q", got, test.want)
+			}
+		})
+	}
+
+	// Relative fallback when CDP URL has no host
+	manager, err := NewWithOptions(nil, Options{RoomPathPrefix: "/room/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Shutdown()
+	if got := manager.viewerURLFromCDPURL("/rooms/stable/", "stable"); got != "/room/stable/" {
+		t.Fatalf("relative viewerURLFromCDPURL = %q, want /room/stable/", got)
+	}
+}

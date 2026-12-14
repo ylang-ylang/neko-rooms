@@ -156,6 +156,7 @@ func (main *MainCtx) Start() {
 	main.agentManager, err = agent.NewWithOptions(main.roomManager, agent.Options{
 		PublicURL:            main.Configs.Server.AgentPublicURL,
 		AdminPathPrefix:      main.Configs.Server.Admin.PathPrefix,
+		RoomPathPrefix:       main.Configs.Room.PathPrefix,
 		KeyStorePath:         keyStorePath,
 		ApprovalHubURL:       main.Configs.Server.ApprovalHub.URL,
 		ApprovalHubServiceID: main.Configs.Server.ApprovalHub.ServiceID,

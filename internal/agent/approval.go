@@ -67,6 +67,7 @@ type approvedPickup struct {
 	label           string
 	token           string
 	cdpURL          string
+	roomURL         string
 	approvedAt      time.Time
 	expiresAt       time.Time
 	pickupExpiresAt time.Time
@@ -188,8 +189,13 @@ func (s *approvalStore) schedulePendingExpiryTimerLocked(rec *approvalRecord, no
 	})
 }
 
-func isValidRoomName(name string) bool {
+// IsValidRoomName validates a Neko room name before routing or request creation.
+func IsValidRoomName(name string) bool {
 	return roomNamePattern.MatchString(name)
+}
+
+func isValidRoomName(name string) bool {
+	return IsValidRoomName(name)
 }
 
 func sanitizeLabel(raw string) string {
@@ -422,11 +428,11 @@ func (s *approvalStore) approve(
 	roomName, requestID, labelOverride string,
 	ttlOverride *int,
 	slidingOverride *bool,
-	cdpURL string,
+	cdpURL, roomURL string,
 	reg *registry,
 ) (KeyMetadata, error) {
-	return s.approveInternal(roomName, true, requestID, labelOverride, ttlOverride, slidingOverride, func(string, string) (string, error) {
-		return cdpURL, nil
+	return s.approveInternal(roomName, true, requestID, labelOverride, ttlOverride, slidingOverride, func(string, string) (string, string, error) {
+		return cdpURL, roomURL, nil
 	}, reg)
 }
 
@@ -436,9 +442,9 @@ func (s *approvalStore) approveByID(
 	labelOverride string,
 	ttlOverride *int,
 	slidingOverride *bool,
-	resolveCDPURL func(roomName, storedRoomBaseURL string) (string, error),
+	resolveURLs func(roomName, storedRoomBaseURL string) (cdpURL, roomURL string, err error),
 ) (KeyMetadata, error) {
-	return s.approveInternal("", false, requestID, labelOverride, ttlOverride, slidingOverride, resolveCDPURL, reg)
+	return s.approveInternal("", false, requestID, labelOverride, ttlOverride, slidingOverride, resolveURLs, reg)
 }
 
 func (s *approvalStore) approveInternal(
@@ -447,7 +453,7 @@ func (s *approvalStore) approveInternal(
 	requestID, labelOverride string,
 	ttlOverride *int,
 	slidingOverride *bool,
-	resolveCDPURL func(roomName, storedRoomBaseURL string) (string, error),
+	resolveURLs func(roomName, storedRoomBaseURL string) (cdpURL, roomURL string, err error),
 	reg *registry,
 ) (KeyMetadata, error) {
 	s.mu.Lock()
@@ -476,7 +482,7 @@ func (s *approvalStore) approveInternal(
 		return KeyMetadata{}, errRequestNotActive
 	}
 
-	cdpURL, err := resolveCDPURL(rec.roomName, rec.roomBaseURL)
+	cdpURL, roomURL, err := resolveURLs(rec.roomName, rec.roomBaseURL)
 	if err != nil {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
@@ -516,12 +522,13 @@ func (s *approvalStore) approveInternal(
 		label:           metadata.Label,
 		token:           token,
 		cdpURL:          cdpURL,
+		roomURL:         roomURL,
 		approvedAt:      now,
 		expiresAt:       metadata.ExpiresAt,
 		pickupExpiresAt: pickupExpires,
 		ttlSeconds:      metadata.TTLSeconds,
 		sliding:         metadata.Sliding,
-		instructions:    agentPrompt(cdpURL, token, metadata.Label, metadata.ExpiresAt, metadata.TTLSeconds, metadata.Sliding),
+		instructions:    agentPrompt(cdpURL, roomURL, token, metadata.Label, metadata.ExpiresAt, metadata.TTLSeconds, metadata.Sliding),
 	}
 	rec.label = metadata.Label
 	rec.status = requestStatusApproved
@@ -587,6 +594,7 @@ type pollResult struct {
 	approvalURL         string
 	keyID               string
 	cdpURL              string
+	roomURL             string
 	token               string
 	expiresAt           time.Time
 	ttlSeconds          int
@@ -682,6 +690,7 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 				keyID:        pickup.keyID,
 				label:        pickup.label,
 				cdpURL:       pickup.cdpURL,
+				roomURL:      pickup.roomURL,
 				token:        pickup.token,
 				expiresAt:    pickup.expiresAt,
 				ttlSeconds:   pickup.ttlSeconds,
@@ -887,7 +896,7 @@ func (s *approvalStore) syncPickupForKey(meta KeyMetadata) {
 			pickup.expiresAt = meta.ExpiresAt
 			pickup.ttlSeconds = meta.TTLSeconds
 			pickup.sliding = meta.Sliding
-			pickup.instructions = agentPrompt(pickup.cdpURL, pickup.token, meta.Label, meta.ExpiresAt, meta.TTLSeconds, meta.Sliding)
+			pickup.instructions = agentPrompt(pickup.cdpURL, pickup.roomURL, pickup.token, meta.Label, meta.ExpiresAt, meta.TTLSeconds, meta.Sliding)
 			pickupExpires := pickup.approvedAt.Add(s.pickupTTL)
 			if meta.ExpiresAt.Before(pickupExpires) {
 				pickupExpires = meta.ExpiresAt
@@ -994,7 +1003,7 @@ func shortDevicePrompt(roomName, requestURL string) string {
 	)
 }
 
-func requestPollingInstructions(roomName, label, userCode, approvalURL, pollURL, pollToken string) string {
+func requestPollingInstructions(roomName, label, userCode, approvalURL, roomURL, pollURL, pollToken string) string {
 	displayLabel := label
 	if displayLabel == "" {
 		displayLabel = "(unset)"
@@ -1011,9 +1020,11 @@ func requestPollingInstructions(roomName, label, userCode, approvalURL, pollURL,
 4. To edit this pending request in place (without creating a duplicate request), send PATCH %s with Authorization: Bearer %s and JSON containing any of "label", "ttl_seconds", or "sliding".
 5. To withdraw this pending request, send DELETE %s with Authorization: Bearer %s.
 6. Every API response returns your current identity in agent_identity and X-Agent-* (and legacy X-Neko-Agent-*) headers.
-7. When "approved", capture the one-time response (it cannot be retrieved a second time). Separate disclosure from private local persistence: never put the bearer token in chat messages, logs, public docs, or git, while long-lived / multi-day or sliding-TTL tokens may be atomically saved to your own private 0600 file in your workspace (e.g. .secrets/, gitignored) for reuse across script or process restarts instead of forcing the user to re-approve, then follow the returned CDP instructions.`,
+7. When "approved", capture the one-time response (it cannot be retrieved a second time). Separate disclosure from private local persistence: never put the bearer token in chat messages, logs, public docs, or git, while long-lived / multi-day or sliding-TTL tokens may be atomically saved to your own private 0600 file in your workspace (e.g. .secrets/, gitignored) for reuse across script or process restarts instead of forcing the user to re-approve, then follow the returned CDP instructions.
+8. If a human ever needs to view or interact with the browser screen (e.g. CAPTCHA, login, QR code), give them room_url (%s), NEVER the CDP endpoint (/rooms/%s/).`,
 		roomName, displayLabel, userCode, approvalURL, userCode,
 		pollURL, pollIntervalSeconds, pollToken,
 		pollURL, pollToken,
-		pollURL, pollToken)
+		pollURL, pollToken,
+		roomURL, roomName)
 }
