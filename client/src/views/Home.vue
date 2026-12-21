@@ -1,21 +1,7 @@
 <template>
   <v-container class="home-container py-4 py-sm-6">
-
-    <div v-if="configConnections" class="ports-gauge text-center mb-4">
-      <div class="ports-gauge-label mb-2">Ports used:</div>
-      <v-progress-circular
-        :rotate="270"
-        :size="gaugeSize"
-        :width="gaugeWidth"
-        :value="(usedConnections / configConnections) * 100"
-        :color="usedConnections == configConnections ? 'red' : 'blue'"
-      >
-        {{ usedConnections }} / {{ configConnections }}
-      </v-progress-circular>
-    </div>
-
     <v-row align="center" class="mb-2">
-      <v-col cols="12" sm="auto" class="d-flex align-center py-2">
+      <v-col cols="12" sm="auto" class="home-toolbar-left d-flex align-center flex-wrap py-2">
         <v-select
           v-model="autoRefresh"
           :items="autoRefreshItems"
@@ -31,6 +17,15 @@
           </template>
           <span>Manual refresh</span>
         </v-tooltip>
+        <v-chip
+          v-if="configConnections"
+          small
+          outlined
+          :color="usedConnections >= configConnections ? 'error' : 'blue lighten-2'"
+          class="ports-status ml-2"
+        >
+          Ports: {{ usedConnections }} / {{ configConnections }}
+        </v-chip>
       </v-col>
       <v-col cols="12" sm class="home-actions d-flex flex-wrap align-center justify-sm-end py-2">
         <Profiles />
@@ -92,14 +87,6 @@ export default class Home extends Vue {
 
   get configConnections() {
     return this.$store.state.roomsConfig.connections
-  }
-
-  get gaugeSize() {
-    return this.$vuetify?.breakpoint?.xsOnly ? 80 : 100
-  }
-
-  get gaugeWidth() {
-    return this.$vuetify?.breakpoint?.xsOnly ? 10 : 15
   }
 
   get usedConnections() {
@@ -218,9 +205,15 @@ export default class Home extends Vue {
 </script>
 
 <style scoped>
+.home-toolbar-left {
+  row-gap: 6px;
+}
 .auto-refresh-select {
   width: 110px;
   flex: 0 0 110px;
+}
+.ports-status {
+  font-weight: 500;
 }
 .home-actions {
   gap: 8px 10px;

@@ -304,15 +304,15 @@
 
     <div
       v-if="agentOverviewLoaded && visibleActiveKeys.length === 0"
-      class="agent-keys-empty-bar mt-3"
+      class="agent-keys-empty-bar mt-2"
       role="status"
     >
-      <div class="agent-keys-empty-header">
-        <v-icon x-small color="teal lighten-2" class="mr-1">mdi-key-variant</v-icon>
-        <span>Active Agent keys (0)</span>
-      </div>
-      <span class="agent-keys-empty-hint text-caption grey--text text--lighten-1">
-        Approved temporary keys appear automatically under their room and persist across Manager restarts until expired or revoked.
+      <span class="agent-keys-empty-header">
+        <v-icon x-small color="grey lighten-1" class="mr-1">mdi-key-variant</v-icon>
+        Active Agent keys (0)
+      </span>
+      <span class="agent-keys-empty-hint text-caption grey--text">
+        · Approved keys appear under their room and persist across Manager restarts until expired or revoked.
       </span>
     </div>
 
@@ -339,12 +339,18 @@
       </v-card>
     </v-dialog>
 
-    <v-dialog v-model="dialog" max-width="920px">
+    <v-dialog v-model="dialog" max-width="720px">
       <v-card>
-        <v-card-title class="headline">
-          Room information
+        <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
+          <span class="text-h6 text-truncate">
+            Room<template v-if="infoRoom && infoRoom.name"> · {{ infoRoom.name }}</template>
+          </span>
+          <v-btn icon small aria-label="Close room information" @click="dialog = false">
+            <v-icon small>mdi-close</v-icon>
+          </v-btn>
         </v-card-title>
-        <v-card-text>
+        <v-divider />
+        <v-card-text class="pt-4">
           <RoomInfo v-if="dialog" :roomId="roomId" @recreated="onRoomRecreated" @close="dialog = false" />
         </v-card-text>
         <v-card-actions>
@@ -789,6 +795,10 @@ export default class RoomsList extends Vue {
     return this.$store.state.rooms
   }
 
+  get infoRoom(): RoomEntry | undefined {
+    return this.rooms.find(({ id }: RoomEntry) => id === this.roomId)
+  }
+
   onRoomRecreated(newRoomId?: string): void {
     if (newRoomId) {
       this.roomId = newRoomId
@@ -967,20 +977,16 @@ export default class RoomsList extends Vue {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px 12px;
-  padding: 8px 14px;
-  border-radius: 6px;
-  border: 1px dashed rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.02);
+  gap: 4px 6px;
+  padding: 4px 2px;
+  opacity: 0.72;
 }
 .agent-keys-empty-header {
   display: inline-flex;
   align-items: center;
-  font-size: 0.78rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #80cbc4;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.75);
 }
 .room-agent-section {
   display: flex;

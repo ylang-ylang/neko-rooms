@@ -193,6 +193,37 @@ test('denied or absent clipboard reports failure and leaves text selected for ma
   }
 })
 
+test('copyText works via synchronous execCommand on HTTP origins and falls back to navigator.clipboard', async () => {
+  const appended = []
+  const fakeBody = {
+    appendChild(el) { el.parentNode = fakeBody; appended.push(el) },
+    removeChild(el) { el.parentNode = null },
+  }
+  const makeTextarea = () => ({
+    value: '',
+    style: {},
+    setAttribute: () => undefined,
+    focus: () => undefined,
+    select: () => undefined,
+    setSelectionRange: () => undefined,
+  })
+  const httpHelper = load('src/utils/clipboard.ts', {}, {
+    document: { body: fakeBody, createElement: makeTextarea, execCommand: cmd => cmd === 'copy' },
+    navigator: {},
+  })
+  assert.equal(await httpHelper.copyText('secret-pass'), true)
+  assert.equal(appended[0].value, 'secret-pass')
+  assert.equal(appended[0].parentNode, null)
+
+  const modernCopied = []
+  const modernHelper = load('src/utils/clipboard.ts', {}, {
+    document: { body: fakeBody, createElement: makeTextarea, execCommand: () => false },
+    navigator: { clipboard: { writeText: async v => modernCopied.push(v) } },
+  })
+  assert.equal(await modernHelper.copyText('https://neko.local/?pwd=abc'), true)
+  assert.deepEqual(modernCopied, ['https://neko.local/?pwd=abc'])
+})
+
 test('dialog defaults to 1h, loads short prompt verbatim, copies cleanly, and polls/cleans up interval', async () => {
   const intervals = []
   const cleared = []

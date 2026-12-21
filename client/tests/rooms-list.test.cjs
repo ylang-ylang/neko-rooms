@@ -633,8 +633,9 @@ test('RoomInfo shows Neko image, outdated warning tooltip, Recreate button, and 
 
   const infoExports = {}
   const infoMocks = {
-    './RoomLink.vue': Vue.extend({ props: ['roomId', 'password', 'label'] }),
+    './RoomLink.vue': Vue.extend({ props: ['roomId', 'room', 'password', 'label'] }),
     './RoomActionBtn.vue': action,
+    '@/utils/neko-image': nekoImageUtils,
     '@/api/index': {},
   }
   runInNewContext(ts.transpileModule(infoSfc.script.content, {
@@ -716,10 +717,13 @@ test('RoomInfo shows Neko image, outdated warning tooltip, Recreate button, and 
   }
   const findImageRow = vnode => walkInfo(vnode).find(node => node.data?.staticClass?.includes('room-info-image'))
 
-  // Outdated room renders image text, warning mdi-update icon with tooltip, and Recreate RoomActionBtn
-  const imageRow = findImageRow(info._render())
+  // Outdated room renders compact image text with full title, warning mdi-update icon with tooltip, and Recreate RoomActionBtn
+  const initialVnode = info._render()
+  const imageRow = findImageRow(initialVnode)
   assert.ok(imageRow, 'expected .room-info-image container inside RoomInfo')
-  assert.match(text(imageRow), new RegExp(pinnedImage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.match(text(imageRow), /chromium:3\.2\.0@270face8/)
+  const imageNameSpan = descendants(imageRow).find(node => node.data?.staticClass?.includes('room-info-image-name'))
+  assert.equal(imageNameSpan.data.attrs.title, pinnedImage)
   const outdatedTooltip = descendants(imageRow).find(node => node.tag === 'v-tooltip')
   assert.ok(outdatedTooltip, 'expected outdated warning tooltip when room.is_outdated is true')
   assert.equal(text(elements(outdatedTooltip.children)[0]).trim(), 'This image is outdated. Recreate room to update it.')
@@ -730,6 +734,16 @@ test('RoomInfo shows Neko image, outdated warning tooltip, Recreate button, and 
   assert.ok(recreateBtn, 'expected RoomActionBtn action="recreate" inside RoomInfo')
   assert.equal(recreateBtn.componentOptions.propsData.roomId, 'old-room-id')
   assert.equal(recreateBtn.componentOptions.propsData.disabled, false)
+
+  // Technical details is collapsed by default and reveals full image when expanded
+  assert.equal(info.technicalPanel, null)
+  assert.equal(info.technicalDetailsOpen, false)
+  assert.doesNotMatch(text(initialVnode), new RegExp(pinnedImage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  info.technicalPanel = 0
+  const expandedVnode = info._render()
+  const expandedAllText = walkInfo(expandedVnode).map(n => n.text || '').join(' ')
+  assert.match(expandedAllText, new RegExp(pinnedImage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  info.technicalPanel = null
 
   // Simulate clicking Recreate via real RoomActionBtn: ROOMS_RECREATE removes old ID and adds new ID
   const statsCallsBefore = dispatches.filter(([t]) => t === 'ROOMS_STATS').length
@@ -792,4 +806,221 @@ test('RoomInfo shows Neko image, outdated warning tooltip, Recreate button, and 
   info.$destroy()
   freshInfo.$destroy()
   listInst.$destroy()
+})
+
+test('RoomInfo hides empty/zero fields and sections, fixes Display name, and omits circular member gauge', async () => {
+  const infoPath = resolve(root, 'src/components/RoomInfo.vue')
+  const infoSfc = compiler.parseComponent(readFileSync(infoPath, 'utf8'))
+  const infoCompiled = compiler.compileToFunctions(infoSfc.template.content)
+  const infoExports = {}
+  const infoMocks = {
+    './RoomLink.vue': Vue.extend({ props: ['roomId', 'room', 'password', 'label'] }),
+    './RoomActionBtn.vue': action,
+    '@/utils/neko-image': nekoImageUtils,
+    '@/api/index': {},
+  }
+  runInNewContext(ts.transpileModule(infoSfc.script.content, {
+    compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: infoPath,
+  }).outputText, {
+    exports: infoExports,
+    require: name => infoMocks[name] || createRequire(infoPath)(name),
+  }, { filename: infoPath })
+  const RoomInfo = infoExports.default
+
+  const storeState = Vue.observable({
+    rooms: [{ ...rooms[0], id: 'sparse-id', name: 'yahaha', running: true, status: 'Up 2 days' }],
+    roomsConfig: { uses_mux: true },
+    browserPolicyExtensions: [],
+  })
+  const sparseSettings = {
+    name: 'yahaha',
+    profile_id: 'prof-123',
+    profile_name: 'yahaha-profile',
+    neko_image: pinnedImage,
+    user_pass: 'u-secret',
+    admin_pass: 'a-secret',
+    max_connections: 0,
+    control_protection: false,
+    implicit_control: true,
+    screen: '1920x1080@30',
+    video_codec: 'VP8',
+    video_bitrate: 0,
+    video_pipeline: '',
+    video_max_fps: 0,
+    audio_codec: 'OPUS',
+    audio_bitrate: 0,
+    audio_pipeline: '',
+    broadcast_pipeline: '',
+    envs: {},
+    labels: {},
+    mounts: [],
+    resources: { nano_cpus: 0, memory: 0, cpu_shares: 0, shm_size: 0, gpus: [], devices: [] },
+    hostname: '',
+    dns: [],
+    browser_policy: null,
+  }
+  const info = new RoomInfo({
+    ...infoCompiled,
+    propsData: { roomId: 'sparse-id' },
+    beforeCreate() {
+      this.$store = {
+        state: storeState,
+        dispatch: async type => {
+          if (type === 'ROOMS_SETTINGS') return { ...sparseSettings }
+          if (type === 'ROOMS_STATS') {
+            return {
+              connections: 2,
+              host: 'm1',
+              members: [
+                { id: 'm1', displayname: 'admin', admin: true, muted: false },
+                { id: 'm2', displayname: 'll', admin: false, muted: true },
+              ],
+            }
+          }
+          return undefined
+        },
+      }
+    },
+  })
+  await settle()
+
+  const walkInfo = node => {
+    if (!node) return []
+    const children = [...(node.children || [])]
+    if (node.tag === 'v-simple-table' && node.data?.scopedSlots?.default) {
+      children.push(...(node.data.scopedSlots.default() || []))
+    }
+    return [node, ...children.flatMap(walkInfo)]
+  }
+
+  // Collapsed by default: shows Access, Essentials, Online members with fixed Display name, no donut chart
+  const collapsedNodes = walkInfo(info._render())
+  const collapsedText = collapsedNodes.map(n => n.text || '').join(' ')
+  assert.equal(collapsedNodes.filter(n => n.tag === 'v-progress-circular').length, 0)
+  assert.match(collapsedText, /Display name/)
+  assert.doesNotMatch(collapsedText, /Dispaly name/)
+  assert.match(collapsedText, /yahaha-profile/)
+  assert.doesNotMatch(collapsedText, /Retained after deployment removal/)
+  assert.doesNotMatch(collapsedText, /prof-123/)
+  assert.match(collapsedText, /admin/)
+  assert.match(collapsedText, /ll/)
+
+  // Expanded Technical details hides all empty/zero fields and empty sections
+  info.technicalPanel = 0
+  const expandedText = walkInfo(info._render()).map(n => n.text || '').join(' ')
+  assert.match(expandedText, /prof-123/)
+  assert.match(expandedText, /Video codec/)
+  assert.match(expandedText, /Audio codec/)
+  assert.doesNotMatch(expandedText, /Video bitrate|Video pipeline|Video max FPS|Audio bitrate|Audio pipeline|Broadcast pipeline/)
+  assert.doesNotMatch(expandedText, /Environment variables|Labels|Mounts|Resources|Network|Browser policy/)
+  assert.doesNotMatch(expandedText, /--undefined--|--not used--|--none--|--system-default--/)
+
+  info.$destroy()
+})
+
+test('RoomLink copies bare password and invite URL separately via clipboard helper', async () => {
+  const linkPath = resolve(root, 'src/components/RoomLink.vue')
+  const linkSfc = compiler.parseComponent(readFileSync(linkPath, 'utf8'))
+  assert.deepEqual(compiler.compile(linkSfc.template.content).errors, [])
+  const linkCompiled = compiler.compileToFunctions(linkSfc.template.content)
+  const copiedValues = []
+  const linkExports = {}
+  const timeouts = []
+  runInNewContext(ts.transpileModule(linkSfc.script.content, {
+    compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: linkPath,
+  }).outputText, {
+    exports: linkExports,
+    window: {
+      setTimeout: fn => { timeouts.push(fn); return timeouts.length },
+      clearTimeout: () => undefined,
+    },
+    HTMLElement: class HTMLElement {},
+    require: name => {
+      if (name === '@/utils/clipboard') return { copyText: async val => { copiedValues.push(val); return true } }
+      if (name === '@/api/index') return {}
+      return createRequire(linkPath)(name)
+    },
+  }, { filename: linkPath })
+
+  const RoomLink = linkExports.default
+  const instance = new RoomLink({
+    ...linkCompiled,
+    propsData: {
+      room: { id: 'r1', name: 'yahaha', url: 'https://neko.local/rooms/yahaha/', running: true },
+      password: 'p@ss word+1',
+      label: 'Open room',
+    },
+  })
+
+  // Masked by default
+  const initialField = descendants(instance._render()).find(n => n.tag === 'v-text-field')
+  assert.equal(initialField.data.attrs.value, '••••••••')
+
+  // Copy password copies bare password only
+  assert.equal(await instance.copyPassword(), true)
+  assert.equal(instance.copiedKind, 'password')
+  assert.equal(copiedValues[0], 'p@ss word+1')
+
+  // Copy invite link copies full room.url + encoded ?pwd=
+  assert.equal(await instance.copyInviteLink(), true)
+  assert.equal(instance.copiedKind, 'link')
+  assert.equal(copiedValues[1], 'https://neko.local/rooms/yahaha/?pwd=p%40ss%20word%2B1')
+
+  // Timeout clears feedback cleanly
+  timeouts[timeouts.length - 1]()
+  assert.equal(instance.copiedKind, '')
+  instance.$destroy()
+})
+
+test('RoomsCreate collapses secondary/advanced panels by default and hides single-image selector from top basics', () => {
+  const createPath = resolve(root, 'src/components/RoomsCreate.vue')
+  const createSfc = compiler.parseComponent(readFileSync(createPath, 'utf8'))
+  assert.deepEqual(compiler.compile(createSfc.template.content).errors, [])
+  const createExports = {}
+  const enums = {
+    BrowserPolicyTypeEnum: { chromium: 'chromium', firefox: 'firefox' },
+    RoomMountTypeEnum: { private: 'private', public: 'public' },
+  }
+  runInNewContext(ts.transpileModule(createSfc.script.content, {
+    compilerOptions: { ...options, module: ts.ModuleKind.CommonJS }, fileName: createPath,
+  }).outputText, {
+    exports: createExports,
+    require: name => {
+      if (name === '@/api/index') return enums
+      if (name === '@/utils/random') return { randomPassword: () => 'randpass' }
+      if (name === '@/utils/room-name') return nameRules
+      if (name === '@/utils/neko-image') return nekoImageUtils
+      return createRequire(createPath)(name)
+    },
+  }, { filename: createPath })
+
+  const RoomsCreate = createExports.default
+  const state = {
+    roomsConfig: { neko_images: [pinnedImage], storage_enabled: true, uses_mux: true },
+    profiles: [],
+    defaultRoomSettings: {
+      name: '', profile_id: '', profile_name: '', clone_profile: false, neko_image: '',
+      max_connections: 10, user_pass: '', admin_pass: '', control_protection: false, implicit_control: false,
+      screen: '1920x1080@30', video_codec: 'VP8', video_bitrate: 3072, video_pipeline: '', video_max_fps: 25,
+      audio_codec: 'OPUS', audio_bitrate: 128, audio_pipeline: '', broadcast_pipeline: '',
+      envs: {}, mounts: [], resources: { nano_cpus: 0, memory: 0, shm_size: 2147483648, devices: [] },
+      hostname: '', dns: [],
+    },
+    defaultBrowserPolicyContent: { extensions: [], developer_tools: true, persistent_data: true },
+    browserPolicyConfig: [],
+    browserPolicyExtensions: [],
+    videoCodecs: ['VP8'],
+    audioCodecs: ['OPUS'],
+    availableScreens: ['1920x1080@30'],
+  }
+
+  const single = new RoomsCreate({ beforeCreate() { this.$store = { state } } })
+  assert.deepEqual(plain(single.openPanels), [])
+  assert.equal(single.showTopImageSelect, false)
+  single.$destroy()
+
+  state.roomsConfig.neko_images = [pinnedImage, 'm1k1o/neko:firefox']
+  const multi = new RoomsCreate({ beforeCreate() { this.$store = { state } } })
+  assert.equal(multi.showTopImageSelect, true)
+  multi.$destroy()
 })

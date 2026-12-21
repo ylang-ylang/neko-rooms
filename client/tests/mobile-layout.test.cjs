@@ -44,19 +44,20 @@ test('App.vue avoids nested fill-height container, strips header/footer clutter,
   assert.doesNotMatch(indexHtml, /m1k1o|Selfhosted collaborative browser|<p>/)
 })
 
-test('Home.vue renders Ports gauge in normal flow, removes Image tools/Pull, and uses responsive flex toolbar', () => {
+test('Home.vue renders compact inline Ports status chip, removes circular gauge and Image tools/Pull, and uses responsive flex toolbar', () => {
   const sfc = parseSfc('src/views/Home.vue')
   const template = sfc.template.content
   const style = sfc.styles.map(block => block.content).join('\n')
 
   assert.doesNotMatch(template, /position:\s*absolute/)
   assert.doesNotMatch(template, /translate\(-50%,\s*-100%\)/)
-  assert.match(template, /class="ports-gauge\b/)
+  assert.doesNotMatch(template, /<v-progress-circular/)
+  assert.match(template, /class="ports-status\b/)
   assert.match(template, /<v-col cols="12" sm="auto"/)
   assert.match(template, /<v-col cols="12" sm class="home-actions d-flex flex-wrap align-center justify-sm-end/)
   assert.doesNotMatch(template, /<(Profiles|RoomsQuick)\s+class="mr-3"/)
   assert.doesNotMatch(template, /Image tools|showImageTools|showImageColumn|show-image-column|<Pull\b/)
-  assert.doesNotMatch(sfc.script.content, /Pull|showImageTools|showImageColumn/)
+  assert.doesNotMatch(sfc.script.content, /Pull|showImageTools|showImageColumn|gaugeSize|gaugeWidth/)
   assert.doesNotMatch(style, /\.image-tools/)
   assert.match(style, /\.home-actions\s*\{[^}]*gap:/s)
 
@@ -83,27 +84,22 @@ test('Home.vue renders Ports gauge in normal flow, removes Image tools/Pull, and
   const sseStub = { addEventListener: () => undefined, close: () => undefined }
   const dispatch = async action => (action === 'EVENTS_SSE' ? sseStub : undefined)
 
-  const mobile = new Home({
+  const instance = new Home({
     beforeCreate() {
-      this.$store = { state: { rooms: [], roomsConfig: { connections: 10 } }, dispatch }
-      this.$vuetify = { breakpoint: { xsOnly: true } }
+      this.$store = {
+        state: {
+          rooms: [{ max_connections: 0 }, { max_connections: 0 }],
+          roomsConfig: { connections: 10 },
+        },
+        dispatch,
+      }
     },
   })
-  assert.equal(mobile.gaugeSize, 80)
-  assert.equal(mobile.gaugeWidth, 10)
-  mobile.$destroy()
-
-  const desktop = new Home({
-    beforeCreate() {
-      this.$store = { state: { rooms: [], roomsConfig: { connections: 10 } }, dispatch }
-      this.$vuetify = { breakpoint: { xsOnly: false } }
-    },
-  })
-  assert.equal(desktop.gaugeSize, 100)
-  assert.equal(desktop.gaugeWidth, 15)
-  assert.equal('showImageTools' in desktop, false)
-  assert.equal('showImageColumn' in desktop, false)
-  desktop.$destroy()
+  assert.equal(instance.configConnections, 10)
+  assert.equal(instance.usedConnections, 2)
+  assert.equal('showImageTools' in instance, false)
+  assert.equal('showImageColumn' in instance, false)
+  instance.$destroy()
 })
 
 test('RoomsList.vue styles mobile rows as distinct cards and overrides room-name/actions cleanly below 600px', () => {
@@ -123,6 +119,7 @@ test('dialogs wrap buttons, stack columns on xs, and prevent narrow-screen horiz
   const create = parseSfc('src/components/RoomsCreate.vue')
   assert.match(create.template.content, /<v-card-actions class="create-actions flex-wrap justify-end">/)
   assert.doesNotMatch(create.template.content, /<v-col(\s+class="[^"]*")?>\s*<v-text-field\s+label="User password"/s)
+  assert.match(create.template.content, /v-expansion-panels[^>]*create-advanced-panels/)
   assert.match(create.styles[0].content, /\.create-actions\s*\{\s*gap:\s*8px;\s*\}/)
 
   const agent = parseSfc('src/components/AgentAccess.vue')
@@ -136,10 +133,16 @@ test('dialogs wrap buttons, stack columns on xs, and prevent narrow-screen horiz
   assert.match(pull.styles[0].content, /\.pull-log pre\s*\{[^}]*white-space:\s*pre-wrap;[^}]*overflow-wrap:\s*anywhere;/s)
 
   const info = parseSfc('src/components/RoomInfo.vue')
-  assert.match(info.template.content, /<v-col cols="12" sm="auto" class="text-center">/)
+  assert.match(info.template.content, /Display name/)
+  assert.doesNotMatch(info.template.content, /Dispaly name/)
+  assert.match(info.template.content, /Technical details/)
   assert.match(info.styles[0].content, /\.room-info\s*::v-deep\s*td/)
+  assert.match(info.styles[0].content, /@media \(max-width: 599px\)\s*\{[\s\S]*\.room-info-access-row\s*\{[^}]*flex-direction:\s*column;/s)
 
   const link = parseSfc('src/components/RoomLink.vue')
   assert.match(link.template.content, /class="room-link d-flex align-center flex-wrap"/)
+  assert.match(link.template.content, /data-action="copy-password"/)
+  assert.match(link.template.content, /data-action="copy-link"/)
+  assert.match(link.template.content, /data-action="open-room"/)
   assert.match(link.styles[0].content, /\.room-link\s*\{[^}]*gap:\s*8px;[^}]*min-width:\s*0;/s)
 })

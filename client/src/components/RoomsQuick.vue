@@ -29,13 +29,19 @@
       </v-list>
     </v-menu>
 
-    <v-dialog v-model="dialog" max-width="920px">
+    <v-dialog v-model="dialog" max-width="720px">
       <v-card>
-        <v-card-title class="headline">
-          Room information
+        <v-card-title class="d-flex align-center justify-space-between py-3 px-4">
+          <span class="text-h6 text-truncate">
+            Room<template v-if="infoRoom && infoRoom.name"> · {{ infoRoom.name }}</template>
+          </span>
+          <v-btn icon small aria-label="Close room information" @click="dialog = false">
+            <v-icon small>mdi-close</v-icon>
+          </v-btn>
         </v-card-title>
-        <v-card-text>
-          <RoomInfo v-if="dialog" :roomId="roomId" />
+        <v-divider />
+        <v-card-text class="pt-4">
+          <RoomInfo v-if="dialog" :roomId="roomId" @recreated="onRoomRecreated" @close="dialog = false" />
         </v-card-text>
         <v-card-actions>
           <v-spacer></v-spacer>
@@ -53,6 +59,7 @@ import { Vue, Component } from 'vue-property-decorator'
 import { AxiosError } from 'axios'
 import { randomPassword } from '@/utils/random'
 import { formatNekoImage } from '@/utils/neko-image'
+import { RoomEntry } from '@/api/index'
 
 import RoomInfo from '@/components/RoomInfo.vue'
 
@@ -68,6 +75,18 @@ export default class RoomActionBtn extends Vue {
 
   get nekoImages() {
     return this.$store.state.roomsConfig.neko_images
+  }
+
+  get infoRoom(): RoomEntry | undefined {
+    return this.$store.state.rooms.find(({ id }: RoomEntry) => id === this.roomId)
+  }
+
+  onRoomRecreated(newRoomId?: string): void {
+    if (newRoomId) {
+      this.roomId = newRoomId
+    } else {
+      this.dialog = false
+    }
   }
 
   formatImage(image?: string) {
