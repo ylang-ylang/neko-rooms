@@ -144,6 +144,18 @@ http {
             add_header Referrer-Policy "same-origin" always;
             add_header Cache-Control "no-store" always;
         }
+        location = /.neko/room-ux.js {
+            @HSTS_HEADER@
+            add_header Referrer-Policy "same-origin" always;
+            add_header Cache-Control "no-store" always;
+            proxy_pass $manager$request_uri;
+        }
+        location = /.neko/room-ux.css {
+            @HSTS_HEADER@
+            add_header Referrer-Policy "same-origin" always;
+            add_header Cache-Control "no-store" always;
+            proxy_pass $manager$request_uri;
+        }
         location ~ ^/room/[^/]+/api/login$ {
             limit_req zone=neko_room_login burst=15 nodelay;
             @HSTS_HEADER@
@@ -159,7 +171,7 @@ http {
             add_header Referrer-Policy "same-origin" always;
             add_header Cache-Control "no-store" always;
             sub_filter_once on;
-            sub_filter '<head>' '<head><script src="/.neko/tls-warning.js" data-ca-url="@TLS_WARNING_CA_URL@" data-http-url="@HTTP_FALLBACK_URL@"></script><script src="/.neko/room-ice.js"></script>';
+            sub_filter '<head>' '<head><script src="/.neko/tls-warning.js" data-ca-url="@TLS_WARNING_CA_URL@" data-http-url="@HTTP_FALLBACK_URL@"></script><script src="/.neko/room-ice.js"></script><link rel="stylesheet" href="/.neko/room-ux.css"><script src="/.neko/room-ux.js"></script>';
             proxy_pass $manager$request_uri;
         }
         location /rooms/  { proxy_pass $manager$request_uri; }

@@ -40,7 +40,11 @@ type approvalAdapterMounter interface {
 
 func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Server, proxyHandler http.Handler, agentHandler http.Handler, aggregation ...*aggregate.Gateway) *ServerManagerCtx {
 	logger := log.With().Str("module", "server").Logger()
-	auth := newAdminAuth(config)
+	authCfg := *config
+	if authCfg.Admin.SessionStorePath == "" && roomConfig != nil && roomConfig.StorageEnabled && roomConfig.StorageInternal != "" {
+		authCfg.Admin.SessionStorePath = filepath.Join(roomConfig.StorageInternal, "admin-sessions.json")
+	}
+	auth := newAdminAuth(&authCfg)
 	var approvalAdapter approvalAdapterMounter
 	if mounter, ok := agentHandler.(approvalAdapterMounter); ok {
 		approvalAdapter = mounter
@@ -101,7 +105,7 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		router.Use(func(next http.Handler) http.Handler {
 			viewer := viewerGateway.Middleware(next)
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if auth.isAuthPath(r.URL.Path) || auth.isAPIPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/approval-adapter/") || isAgentRequestPath(r.URL.Path) || (auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root()))) {
+				if auth.isAuthPath(r.URL.Path) || auth.isAPIPath(r.URL.Path) || strings.HasPrefix(r.URL.Path, "/.neko/") || strings.HasPrefix(r.URL.Path, "/approval-adapter/") || isAgentRequestPath(r.URL.Path) || (auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root()))) {
 					next.ServeHTTP(w, r)
 					return
 				}
@@ -192,6 +196,9 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 			})
 		})
 	}
+
+	// Serve reversible Neko room UX helper assets (no secrets, outside Owner auth).
+	mountRoomUXAssets(router, auth.withoutOwnerCredentials)
 
 	// Register public auth endpoints before the protected UI catch-all.
 	auth.mount(router)

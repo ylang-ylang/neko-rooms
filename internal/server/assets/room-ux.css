@@ -1,0 +1,368 @@
+/* Reversible Neko v3 Room UI declutter overlay.
+ * Unlayered rules safely override Tailwind v4 @layer utilities without DOM reparenting.
+ *
+ * 1. Collapse top header bar to 0px and hide the n.eko logo link; dock its right-side
+ *    lock & sidebar buttons into the right end of the 44px bottom bar.
+ * 2. Hide the About (?) dialog trigger.
+ * 3. Compact the 2-row room-bar (~125px) into a single 44px bar with 26px inline
+ *    member mini-avatars (preserving self/admin/host micro-badges & context menu).
+ */
+
+/* Anchor docked header controls to <main> so opening <aside data-testid="side">
+ * automatically keeps them inside <main>'s 44px bottom bar with zero overlap. */
+#neko > main {
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* 1. Collapse top header bar to 0px & hide n.eko brand/GitHub link */
+#neko [data-testid="header"] {
+  height: 0;
+  min-height: 0;
+  max-height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  pointer-events: none;
+}
+
+#neko [data-testid="header"] > div {
+  height: 0;
+  overflow: visible;
+}
+
+#neko [data-testid="header"] a[href*="github.com/m1k1o/neko"] {
+  display: none;
+}
+
+/* Dock header action buttons (lock-control, lock-login, lock-files, side-toggle)
+ * cleanly into the right end of the 44px bottom bar. */
+#neko [data-testid="header"] > div > ul {
+  position: absolute;
+  right: 8px;
+  bottom: 0;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 30;
+  pointer-events: auto;
+}
+
+#neko [data-testid="header"] > div > ul > li {
+  position: relative;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+#neko [data-testid="header"] > div > ul > li > button {
+  width: 30px;
+  height: 30px;
+  border-radius: 5px;
+}
+
+#neko [data-testid="header"] > div > ul > li > span {
+  top: -3px;
+  right: -3px;
+  width: 14px;
+  height: 14px;
+  font-size: 11px;
+  line-height: 14px;
+}
+
+/* 2. Hide About (?) button and its list item */
+#neko [data-testid="room-bar"] li:has([data-testid="about-open"]),
+#neko [data-testid="about-open"] {
+  display: none;
+}
+
+/* 3. Single 44px horizontal bottom bar (visible on desktop & mobile) */
+#neko [data-testid="room-bar"] {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  min-height: 44px;
+  max-height: 44px;
+  padding: 0 var(--neko-ux-dock-w, 152px) 0 8px;
+  overflow: hidden;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  box-sizing: border-box;
+}
+
+/* Compact inline member avatars strip on the left */
+#neko [data-testid="room-bar"] > div:first-child {
+  flex: 0 1 auto;
+  min-height: 0;
+  height: 44px;
+  max-width: 240px;
+  display: flex;
+  align-items: center;
+  padding: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+#neko [data-testid="room-bar"] > div:first-child::-webkit-scrollbar {
+  display: none;
+}
+
+#neko [data-testid="room-bar"] > div:first-child > div {
+  margin: 0;
+  padding: 0 4px 0 2px;
+  display: flex;
+  align-items: center;
+}
+
+#neko [data-testid="room-bar"] > div:first-child ul {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  white-space: nowrap;
+}
+
+#neko [data-testid="room-bar"] > div:first-child li {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Vertical divider between self avatar and other room members */
+#neko [data-testid="room-bar"] > div:first-child li[class*="before:"] {
+  margin-left: 8px;
+}
+
+#neko [data-testid="room-bar"] > div:first-child li[class*="before:"]::before {
+  content: "";
+  position: absolute;
+  left: -6px;
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  height: 20px;
+  width: 1px;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+/* 26px circular mini-avatars with crisp micro-badges */
+#neko [data-testid="member"] {
+  position: relative;
+  width: 26px;
+  height: 26px;
+  margin: 0;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#neko [data-testid="member"] > div {
+  width: 26px !important;
+  height: 26px !important;
+  line-height: 26px !important;
+  font-size: 11px !important;
+  font-weight: 600;
+}
+
+/* Self check & Admin crown top-right micro-badges */
+#neko [data-testid="member"] > svg:not([class*="mt-[42px]"]) {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  left: auto;
+  margin: 0;
+  width: 11px;
+  height: 11px;
+  z-index: 2;
+}
+
+/* Active host/controller bottom-right micro-badge */
+#neko [data-testid="member"] > svg[class*="mt-[42px]"] {
+  position: absolute;
+  bottom: -3px;
+  right: -3px;
+  top: auto;
+  left: auto;
+  margin: 0;
+  width: 13px;
+  height: 13px;
+  padding: 2px;
+  z-index: 2;
+}
+
+/* Controls container: flex row filling remaining width between avatars and docked buttons */
+#neko [data-testid="room-bar"] > div:last-child {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* Left utility cluster: admin-badge + language selector */
+#neko [data-testid="room-bar"] > div:last-child > ul:first-child {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+#neko [data-testid="room-bar"] > div:last-child > ul:first-child > li {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+#neko [data-testid="admin-badge"] svg {
+  width: 16px;
+  height: 16px;
+}
+
+#neko [data-testid="lang"] {
+  height: 24px;
+  font-size: 11px;
+  padding: 0 5px;
+  line-height: 22px;
+}
+
+/* Center playback/control cluster */
+#neko [data-testid="room-bar"] > div:last-child > ul:nth-child(2) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  margin: 0 auto;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+#neko [data-testid="room-bar"] > div:last-child > ul:nth-child(2) svg {
+  width: 20px;
+  height: 20px;
+}
+
+#neko [data-testid="room-bar"] > div:last-child > ul:nth-child(2) label svg {
+  width: 8px;
+  height: 8px;
+}
+
+#neko [data-testid="room-bar"] input[type="range"].slider {
+  width: 96px;
+  height: 16px;
+}
+
+/* Right emotes cluster */
+#neko [data-testid="room-bar"] > div:last-child > div:last-child {
+  margin: 0;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+#neko [data-testid="room-bar"] > div:last-child > div:last-child ul {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+}
+
+#neko [data-testid="room-bar"] > div:last-child > div:last-child li {
+  margin: 0 2px;
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+}
+
+#neko [data-testid="emotes-open"] svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* Sidebar aligns cleanly to top: 0 */
+#neko > [data-testid="side"] {
+  top: 0;
+  max-height: 100vh;
+}
+
+/* Compact mobile layout (<= 768px, e.g. 390px phone viewport) */
+@media only screen and (max-width: 768px) {
+  #neko [data-testid="room-bar"] {
+    display: flex;
+    gap: 4px;
+    padding: 0 var(--neko-ux-dock-w, 134px) 0 6px;
+  }
+
+  #neko [data-testid="header"] > div > ul {
+    right: 6px;
+    gap: 4px;
+  }
+
+  #neko [data-testid="header"] > div > ul > li > button {
+    width: 28px;
+    height: 28px;
+  }
+
+  #neko [data-testid="room-bar"] > div:first-child {
+    max-width: 82px;
+  }
+
+  #neko [data-testid="member"] {
+    width: 24px;
+    height: 24px;
+  }
+
+  #neko [data-testid="member"] > div {
+    width: 24px !important;
+    height: 24px !important;
+    line-height: 24px !important;
+    font-size: 10px !important;
+  }
+
+  /* Hide secondary controls on narrow screens to keep 1 crisp 44px row with zero overlap */
+  #neko [data-testid="room-bar"] > div:last-child > ul:first-child,
+  #neko [data-testid="room-bar"] input[type="range"].slider,
+  #neko [data-testid="room-bar"] > div:last-child > div:last-child li:not(:has([data-testid="emotes-open"])) {
+    display: none;
+  }
+
+  #neko [data-testid="room-bar"] > div:last-child {
+    gap: 4px;
+    justify-content: flex-start;
+  }
+
+  #neko [data-testid="room-bar"] > div:last-child > ul:nth-child(2) {
+    margin: 0 auto 0 2px;
+    gap: 0;
+  }
+
+  #neko [data-testid="room-bar"] > div:last-child > ul:nth-child(2) button {
+    padding-left: 3px;
+    padding-right: 3px;
+  }
+
+  #neko [data-testid="room-bar"] > div:last-child > ul:nth-child(2) label {
+    transform: scale(0.84);
+    margin: 0;
+  }
+}
+
+@media only screen and (max-width: 420px) {
+  #neko [data-testid="room-bar"] > div:last-child > div:last-child {
+    display: none;
+  }
+}

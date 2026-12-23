@@ -633,7 +633,7 @@ test('RoomInfo shows Neko image, outdated warning tooltip, Recreate button, and 
 
   const infoExports = {}
   const infoMocks = {
-    './RoomLink.vue': Vue.extend({ props: ['roomId', 'room', 'password', 'label'] }),
+    './RoomLink.vue': Vue.extend({ props: ['roomId', 'room', 'password', 'username', 'label'] }),
     './RoomActionBtn.vue': action,
     '@/utils/neko-image': nekoImageUtils,
     '@/api/index': {},
@@ -814,7 +814,7 @@ test('RoomInfo hides empty/zero fields and sections, fixes Display name, and omi
   const infoCompiled = compiler.compileToFunctions(infoSfc.template.content)
   const infoExports = {}
   const infoMocks = {
-    './RoomLink.vue': Vue.extend({ props: ['roomId', 'room', 'password', 'label'] }),
+    './RoomLink.vue': Vue.extend({ props: ['roomId', 'room', 'password', 'username', 'label'] }),
     './RoomActionBtn.vue': action,
     '@/utils/neko-image': nekoImageUtils,
     '@/api/index': {},
@@ -896,6 +896,14 @@ test('RoomInfo hides empty/zero fields and sections, fixes Display name, and omi
   // Collapsed by default: shows Access, Essentials, Online members with fixed Display name, no donut chart
   const collapsedNodes = walkInfo(info._render())
   const collapsedText = collapsedNodes.map(n => n.text || '').join(' ')
+  const roomLinks = collapsedNodes.filter(n => n.componentOptions?.propsData && 'password' in n.componentOptions.propsData)
+  assert.deepEqual(
+    plain(roomLinks.map(n => ({ username: n.componentOptions.propsData.username, password: n.componentOptions.propsData.password }))),
+    [
+      { username: 'user', password: 'u-secret' },
+      { username: 'admin', password: 'a-secret' },
+    ],
+  )
   assert.equal(collapsedNodes.filter(n => n.tag === 'v-progress-circular').length, 0)
   assert.match(collapsedText, /Display name/)
   assert.doesNotMatch(collapsedText, /Dispaly name/)
@@ -961,7 +969,7 @@ test('RoomLink copies bare password and invite URL separately via clipboard help
   assert.equal(instance.copiedKind, 'password')
   assert.equal(copiedValues[0], 'p@ss word+1')
 
-  // Copy invite link copies full room.url + encoded ?pwd=
+  // Copy invite link copies full room.url + encoded ?pwd= when username is omitted
   assert.equal(await instance.copyInviteLink(), true)
   assert.equal(instance.copiedKind, 'link')
   assert.equal(copiedValues[1], 'https://neko.local/rooms/yahaha/?pwd=p%40ss%20word%2B1')
@@ -970,6 +978,30 @@ test('RoomLink copies bare password and invite URL separately via clipboard help
   timeouts[timeouts.length - 1]()
   assert.equal(instance.copiedKind, '')
   instance.$destroy()
+
+  // With username="user" and username="admin", invite URL includes ?usr=...&pwd=... to skip Neko name prompt
+  for (const role of ['user', 'admin']) {
+    const roleCopied = []
+    const roleInst = new RoomLink({
+      ...linkCompiled,
+      propsData: {
+        room: { id: 'r1', name: 'yahaha', url: 'https://neko.local/room/yahaha/', running: true },
+        password: 'p@ss word+1',
+        username: role,
+        label: 'Open room',
+      },
+    })
+    const expectedURL = `https://neko.local/room/yahaha/?usr=${role}&pwd=p%40ss%20word%2B1`
+    assert.equal(roleInst.url, expectedURL)
+    const beforeLen = copiedValues.length
+    assert.equal(await roleInst.copyInviteLink(), true)
+    roleCopied.push(copiedValues[beforeLen])
+    assert.deepEqual(roleCopied, [expectedURL])
+    const openBtn = descendants(roleInst._render()).find(n => n.tag === 'v-tooltip' && n.data?.scopedSlots?.activator && descendants(n.data.scopedSlots.activator({ on: {}, attrs: {} })[0]).some(c => c.data?.attrs?.['data-action'] === 'open-room'))
+    const openActivator = openBtn.data.scopedSlots.activator({ on: {}, attrs: {} })[0]
+    assert.equal(openActivator.data.attrs.href, expectedURL)
+    roleInst.$destroy()
+  }
 })
 
 test('RoomsCreate collapses secondary/advanced panels by default and hides single-image selector from top basics', () => {

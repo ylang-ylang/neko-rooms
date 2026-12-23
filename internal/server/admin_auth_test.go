@@ -386,7 +386,11 @@ func TestFormSessionRotationExpiryAndRestart(t *testing.T) {
 	res, body = restarted.request(t, "GET", restarted.apiURL, "", nil, fresh)
 	expectStatus(t, res, http.StatusUnauthorized, body)
 	h.manager.auth.mu.Lock()
-	h.manager.auth.sessions[sha256.Sum256([]byte(fresh.Value))] = time.Now().Add(-time.Second)
+	h.manager.auth.sessions[sha256.Sum256([]byte(fresh.Value))] = adminSession{
+		username:  testOwner,
+		createdAt: time.Now().Add(-time.Hour),
+		expiresAt: time.Now().Add(-time.Second),
+	}
 	h.manager.auth.mu.Unlock()
 	res, body = h.request(t, "GET", h.apiURL, "", http.Header{"Authorization": {basicHeader(testOwner, testPassword)}}, fresh)
 	expectStatus(t, res, http.StatusUnauthorized, body)

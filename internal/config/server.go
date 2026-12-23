@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -18,12 +19,14 @@ type ApprovalHub struct {
 }
 
 type Admin struct {
-	Static     string
-	PathPrefix string
-	ProxyAuth  string
-	AuthMode   string
-	Username   string
-	Password   string
+	Static           string
+	PathPrefix       string
+	ProxyAuth        string
+	AuthMode         string
+	Username         string
+	Password         string
+	SessionTTL       time.Duration
+	SessionStorePath string
 }
 
 // AuthenticationMode resolves the effective manager authentication mode. The
@@ -168,6 +171,11 @@ func (s *Server) Init(cmd *cobra.Command) error {
 		return err
 	}
 
+	cmd.PersistentFlags().Duration("admin.session_ttl", 30*24*time.Hour, "sliding lifetime for persistent owner web sessions")
+	if err := viper.BindPFlag("admin.session_ttl", cmd.PersistentFlags().Lookup("admin.session_ttl")); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -221,6 +229,7 @@ func (s *Server) Set() {
 	}
 	s.Admin.Username = viper.GetString("admin.username")
 	s.Admin.Password = viper.GetString("admin.password")
+	s.Admin.SessionTTL = viper.GetDuration("admin.session_ttl")
 	// The implicit username=admin flag default has historically allowed an
 	// unconfigured server to run without authentication. Do not mistake it for
 	// explicitly configured, incomplete credentials.

@@ -117,6 +117,13 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn("proxy_set_header X-Forwarded-Proto http", (state / "nginx.conf").read_text())
         room_location = (state / "nginx.conf").read_text().split("location /room/ {", 1)[1].split("}", 1)[0]
         self.assertNotIn("proxy_set_header", room_location)  # Preserve inherited WebSocket headers.
+        self.assertIn('<link rel="stylesheet" href="/.neko/room-ux.css"><script src="/.neko/room-ux.js"></script>', room_location)
+        for ux_path in ("/.neko/room-ux.js", "/.neko/room-ux.css"):
+            ux_location = (state / "nginx.conf").read_text().split(f"location = {ux_path} {{", 1)[1].split("}", 1)[0]
+            self.assertIn("proxy_pass $manager$request_uri;", ux_location)
+            self.assertIn('add_header Referrer-Policy "same-origin" always;', ux_location)
+            self.assertIn('add_header Cache-Control "no-store" always;', ux_location)
+            self.assertNotIn("proxy_set_header", ux_location)
         agent_location = (state / "nginx.conf").read_text().split("location ~ ^/room/[^/]+/(?:json(?:/.*)?|devtools/.*|agent(?:/.*)?)$ {", 1)[1].split("}", 1)[0]
         self.assertIn("proxy_pass $manager$request_uri;", agent_location)
         self.assertNotIn("proxy_set_header", agent_location)
@@ -324,6 +331,15 @@ class ConfigurationTests(unittest.TestCase):
         room_login = nginx.split("location ~ ^/room/[^/]+/api/login$ {", 1)[1].split("}", 1)[0]
         self.assertNotIn("proxy_set_header", room_login)
         self.assertIn("limit_req zone=neko_room_login", room_login)
+        room_location = nginx.split("location /room/ {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("proxy_set_header", room_location)
+        self.assertIn('<link rel="stylesheet" href="/.neko/room-ux.css"><script src="/.neko/room-ux.js"></script>', room_location)
+        for ux_path in ("/.neko/room-ux.js", "/.neko/room-ux.css"):
+            ux_location = nginx.split(f"location = {ux_path} {{", 1)[1].split("}", 1)[0]
+            self.assertIn("proxy_pass $manager$request_uri;", ux_location)
+            self.assertIn('add_header Referrer-Policy "same-origin" always;', ux_location)
+            self.assertIn('add_header Cache-Control "no-store" always;', ux_location)
+            self.assertNotIn("proxy_set_header", ux_location)
         for text in ("req.proto_http", "2112a442", "reject if WAIT_END", "init-addr none", "frontend plain_entry", "bind :3480", "gateway:8083"):
             self.assertIn(text, classifier)
         for text in ("listening-ip=172.29.70.10", "no-tcp-relay", "allowed-peer-ip=172.29.70.1-172.29.70.254"):
@@ -348,6 +364,12 @@ class ConfigurationTests(unittest.TestCase):
         self.assertIn('"neko.public.test" 1;', nginx)
         self.assertIn("proxy_set_header X-Forwarded-Port 443;", nginx)
         self.assertIn('add_header Strict-Transport-Security "max-age=31536000" always;', nginx)
+        for ux_path in ("/.neko/room-ux.js", "/.neko/room-ux.css"):
+            ux_location = nginx.split(f"location = {ux_path} {{", 1)[1].split("}", 1)[0]
+            self.assertIn('add_header Strict-Transport-Security "max-age=31536000" always;', ux_location)
+            self.assertIn('add_header Referrer-Policy "same-origin" always;', ux_location)
+            self.assertIn('add_header Cache-Control "no-store" always;', ux_location)
+            self.assertNotIn("proxy_set_header", ux_location)
         room_ice = (state / "room-ice.js").read_text()
         self.assertIn("turns:neko.public.test:443?transport=tcp", room_ice)
         self.assertNotIn("192.168.", room_ice)

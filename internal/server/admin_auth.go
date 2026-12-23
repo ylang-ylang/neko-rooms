@@ -20,22 +20,28 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/rs/zerolog/log"
 
 	"github.com/m1k1o/neko-rooms/internal/config"
 )
 
 const adminSessionCookie = "neko_rooms_admin_session"
 const adminPlainSessionCookie = adminSessionCookie + "_http"
-const adminSessionLifetime = 7 * 24 * time.Hour
+const adminSessionLifetime = 30 * 24 * time.Hour
+const adminSessionRenewInterval = time.Hour
 
-// Only hashes of opaque, cryptographically random tokens are kept in memory.
-// A manager restart deliberately invalidates every owner session.
+// Only hashes of opaque, cryptographically random tokens are kept in memory
+// and persisted to disk (0600, atomic rename). Plaintext tokens are never stored.
 type adminAuth struct {
-	config   *config.Server
-	mode     string
-	prefix   string
-	mu       sync.Mutex
-	sessions map[[32]byte]time.Time
+	config        *config.Server
+	mode          string
+	prefix        string
+	lifetime      time.Duration
+	renewInterval time.Duration
+	now           func() time.Time
+	store         *adminSessionStore
+	mu            sync.Mutex
+	sessions      map[[32]byte]adminSession
 }
 
 func newAdminAuth(cfg *config.Server) *adminAuth {
@@ -43,11 +49,41 @@ func newAdminAuth(cfg *config.Server) *adminAuth {
 	if err != nil {
 		panic(fmt.Errorf("invalid admin authentication configuration: %w", err))
 	}
-	return &adminAuth{
-		config: cfg, mode: mode,
-		prefix:   strings.TrimSuffix(path.Join("/", cfg.Admin.PathPrefix), "/"),
-		sessions: make(map[[32]byte]time.Time),
+	lifetime := cfg.Admin.SessionTTL
+	if lifetime <= 0 {
+		lifetime = adminSessionLifetime
 	}
+	a := &adminAuth{
+		config:        cfg,
+		mode:          mode,
+		prefix:        strings.TrimSuffix(path.Join("/", cfg.Admin.PathPrefix), "/"),
+		lifetime:      lifetime,
+		renewInterval: adminSessionRenewInterval,
+		now:           time.Now,
+		sessions:      make(map[[32]byte]adminSession),
+	}
+	if cfg.Admin.SessionStorePath != "" {
+		store, err := newAdminSessionStore(cfg.Admin.SessionStorePath)
+		if err != nil {
+			log.Warn().Err(err).Str("path", cfg.Admin.SessionStorePath).Msg("persistent admin session store disabled; sessions will stay in memory only")
+		} else {
+			a.store = store
+			loaded, pruned, err := store.load(a.now().UTC(), cfg.Admin.Username)
+			if err != nil {
+				log.Warn().Err(err).Str("path", cfg.Admin.SessionStorePath).Msg("cannot load persistent admin sessions; starting with empty session table")
+			} else {
+				a.sessions = loaded
+				if pruned {
+					a.persistLocked()
+				}
+				log.Info().
+					Str("path", cfg.Admin.SessionStorePath).
+					Int("loaded_sessions", len(a.sessions)).
+					Msg("persistent admin session store enabled")
+			}
+		}
+	}
+	return a
 }
 
 func (a *adminAuth) root() string      { return a.prefix + "/" }
@@ -83,18 +119,54 @@ func (a *adminAuth) cookieName(r *http.Request) string {
 	return adminSessionCookie
 }
 
+func (a *adminAuth) persistLocked() {
+	if a.store == nil {
+		return
+	}
+	if err := a.store.save(toPersistedAdminSessions(a.sessions)); err != nil {
+		log.Warn().Err(err).Str("path", a.store.path).Msg("unable to persist admin sessions")
+	}
+}
+
+func (a *adminAuth) shouldRenew(sess adminSession, now time.Time) bool {
+	if a.renewInterval <= 0 {
+		return true
+	}
+	return !sess.expiresAt.After(now.Add(a.lifetime - a.renewInterval))
+}
+
 func (a *adminAuth) sessionValid(r *http.Request) bool {
+	return a.validateSession(nil, r)
+}
+
+func (a *adminAuth) validateSession(w http.ResponseWriter, r *http.Request) bool {
 	cookie, err := r.Cookie(a.cookieName(r))
 	if err != nil || len(cookie.Value) != base64.RawURLEncoding.EncodedLen(32) {
 		return false
 	}
 	key := sha256.Sum256([]byte(cookie.Value))
+	now := a.now().UTC()
+	var renewed *adminSession
+
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	expires, ok := a.sessions[key]
-	if ok && !time.Now().Before(expires) {
+	sess, ok := a.sessions[key]
+	if ok && !now.Before(sess.expiresAt) {
 		delete(a.sessions, key)
+		a.persistLocked()
+		a.mu.Unlock()
 		return false
+	}
+	if ok && w != nil && a.shouldRenew(sess, now) {
+		sess.expiresAt = now.Add(a.lifetime)
+		a.sessions[key] = sess
+		a.persistLocked()
+		copied := sess
+		renewed = &copied
+	}
+	a.mu.Unlock()
+
+	if renewed != nil {
+		http.SetCookie(w, a.cookie(r, cookie.Value, renewed.expiresAt, int(a.lifetime.Seconds())))
 	}
 	return ok
 }
@@ -103,10 +175,18 @@ func (a *adminAuth) revoke(r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	// Revoke every matching cookie, including ambiguous duplicate paths.
+	changed := false
 	for _, cookie := range r.Cookies() {
 		if cookie.Name == adminSessionCookie || cookie.Name == adminPlainSessionCookie {
-			delete(a.sessions, sha256.Sum256([]byte(cookie.Value)))
+			key := sha256.Sum256([]byte(cookie.Value))
+			if _, ok := a.sessions[key]; ok {
+				delete(a.sessions, key)
+				changed = true
+			}
 		}
+	}
+	if changed {
+		a.persistLocked()
 	}
 }
 
@@ -126,19 +206,24 @@ func (a *adminAuth) createSession(w http.ResponseWriter, r *http.Request) error 
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw[:])
 	key := sha256.Sum256([]byte(token))
-	now := time.Now()
-	expires := now.Add(adminSessionLifetime)
+	now := a.now().UTC()
+	expires := now.Add(a.lifetime)
 	a.revoke(r)
 	a.mu.Lock()
 	// Sweep expired entries on issuance, without a background lifecycle.
-	for key, expiry := range a.sessions {
-		if !now.Before(expiry) {
-			delete(a.sessions, key)
+	for k, sess := range a.sessions {
+		if !now.Before(sess.expiresAt) {
+			delete(a.sessions, k)
 		}
 	}
-	a.sessions[key] = expires
+	a.sessions[key] = adminSession{
+		username:  a.config.Admin.Username,
+		createdAt: now,
+		expiresAt: expires,
+	}
+	a.persistLocked()
 	a.mu.Unlock()
-	http.SetCookie(w, a.cookie(r, token, expires, int(adminSessionLifetime.Seconds())))
+	http.SetCookie(w, a.cookie(r, token, expires, int(a.lifetime.Seconds())))
 	return nil
 }
 
@@ -174,7 +259,7 @@ func (a *adminAuth) protect(next http.Handler) http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			// Deliberately never inspect Authorization: cached Basic credentials
 			// and temporary Agent Bearer keys cannot establish an owner session.
-			if !a.sessionValid(r) {
+			if !a.validateSession(w, r) {
 				ext := path.Ext(r.URL.Path)
 				html := ext == ".html" || r.URL.Path == a.prefix || r.URL.Path == a.root() ||
 					(ext == "" && strings.Contains(r.Header.Get("Accept"), "text/html"))

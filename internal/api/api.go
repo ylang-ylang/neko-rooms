@@ -1,6 +1,9 @@
 package api
 
 import (
+	"net/http"
+	"time"
+
 	"github.com/go-chi/chi/v5"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -10,10 +13,12 @@ import (
 )
 
 type ApiManagerCtx struct {
-	logger zerolog.Logger
-	rooms  types.RoomManager
-	pull   types.PullManager
-	agent  *agent.Manager
+	logger       zerolog.Logger
+	rooms        types.RoomManager
+	pull         types.PullManager
+	agent        *agent.Manager
+	httpClient   *http.Client
+	roomLoginURL func(entry *types.RoomEntry) (string, error)
 }
 
 func New(rooms types.RoomManager, pull types.PullManager, agent *agent.Manager) *ApiManagerCtx {
@@ -22,6 +27,12 @@ func New(rooms types.RoomManager, pull types.PullManager, agent *agent.Manager) 
 		rooms:  rooms,
 		pull:   pull,
 		agent:  agent,
+		httpClient: &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 	}
 }
 
@@ -70,6 +81,7 @@ func (manager *ApiManagerCtx) Mount(r chi.Router) {
 		r.Post("/pause", manager.roomGenericAction(manager.rooms.Pause))
 		r.Post("/recreate", manager.roomRecreate)
 		r.Post("/clone", manager.roomClone)
+		r.Post("/owner-login", manager.roomOwnerLogin)
 	})
 
 	r.Get("/docker-compose.yaml", manager.dockerCompose)

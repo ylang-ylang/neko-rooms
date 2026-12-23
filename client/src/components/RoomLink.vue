@@ -92,6 +92,7 @@ export default class RoomLink extends Vue {
   @Prop(String) readonly roomId?: string
   @Prop(Object) readonly room?: RoomEntry
   @Prop(String) readonly password!: string
+  @Prop({ type: String, default: '' }) readonly username!: string
   @Prop({ type: String, default: '' }) readonly label!: string
 
   public showPass = false
@@ -107,7 +108,10 @@ export default class RoomLink extends Vue {
 
   get url(): string {
     if (!this.resolvedRoom || !this.resolvedRoom.url) return ''
-    return this.resolvedRoom.url + '?pwd=' + encodeURIComponent(this.password)
+    const query = this.username
+      ? 'usr=' + encodeURIComponent(this.username) + '&pwd=' + encodeURIComponent(this.password)
+      : 'pwd=' + encodeURIComponent(this.password)
+    return this.resolvedRoom.url + '?' + query
   }
 
   get openTooltip(): string {

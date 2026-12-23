@@ -32,6 +32,7 @@
                 :roomId="roomId"
                 :room="room"
                 :password="settings.user_pass"
+                username="user"
                 label="Open room"
               />
             </div>
@@ -43,6 +44,7 @@
                 :roomId="roomId"
                 :room="room"
                 :password="settings.admin_pass"
+                username="admin"
                 label="Open room"
               />
             </div>
