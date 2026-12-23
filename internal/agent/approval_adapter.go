@@ -342,19 +342,20 @@ func (c *idempotencyCache) put(k idempotencyKey, status int, body []byte, now ti
 // --- Outbound Event Types & Async Pusher ---
 
 type adapterRequestEventPayload struct {
-	RequestID           string   `json:"request_id"`
-	Status              string   `json:"status,omitempty"`
-	RequesterLabel      string   `json:"requester_label,omitempty"`
-	Purpose             string   `json:"purpose,omitempty"`
-	ResourceLabel       string   `json:"resource_label,omitempty"`
-	UserCode            string   `json:"user_code,omitempty"`
-	Scopes              []string `json:"scopes,omitempty"`
-	RequestedTTLSeconds int      `json:"requested_ttl_seconds,omitempty"`
-	Sliding             *bool    `json:"sliding,omitempty"`
-	ExpiresAt           string   `json:"expires_at,omitempty"`
-	ServiceWebURL       string   `json:"service_web_url,omitempty"`
-	ResolvedBy          string   `json:"resolved_by,omitempty"`
-	Reason              string   `json:"reason,omitempty"`
+	RequestID           string         `json:"request_id"`
+	Status              string         `json:"status,omitempty"`
+	RequesterLabel      string         `json:"requester_label,omitempty"`
+	Purpose             string         `json:"purpose,omitempty"`
+	ResourceLabel       string         `json:"resource_label,omitempty"`
+	UserCode            string         `json:"user_code,omitempty"`
+	Scopes              []string       `json:"scopes,omitempty"`
+	RequestedTTLSeconds int            `json:"requested_ttl_seconds,omitempty"`
+	Sliding             *bool          `json:"sliding,omitempty"`
+	ExpiresAt           string         `json:"expires_at,omitempty"`
+	ServiceWebURL       string         `json:"service_web_url,omitempty"`
+	ResolvedBy          string         `json:"resolved_by,omitempty"`
+	Reason              string         `json:"reason,omitempty"`
+	Metadata            map[string]any `json:"metadata,omitempty"`
 }
 
 type adapterGrantPayload struct {
@@ -710,6 +711,7 @@ func buildPendingRequestPayload(meta PendingRequestMetadata, serviceWebURL strin
 		Sliding:             boolPtr(meta.RequestedSliding),
 		ExpiresAt:           meta.ExpiresAt.UTC().Format(time.RFC3339),
 		ServiceWebURL:       serviceWebURL,
+		Metadata:            cloneMetadataMap(meta.Metadata),
 	}
 	if includeStatus {
 		payload.Status = "pending"
@@ -757,12 +759,13 @@ func (m *Manager) emitRequestUpdated(meta PendingRequestMetadata, serviceWebURL 
 	m.emitApprovalEvent("request.updated", &payload, nil)
 }
 
-func (m *Manager) emitRequestResolved(requestID, status, resolvedBy, reason string, grant *KeyMetadata) {
+func (m *Manager) emitRequestResolved(requestID, status, resolvedBy, reason string, grant *KeyMetadata, metadata map[string]any) {
 	reqPayload := &adapterRequestEventPayload{
 		RequestID:  requestID,
 		Status:     status,
 		ResolvedBy: resolvedBy,
 		Reason:     reason,
+		Metadata:   cloneMetadataMap(metadata),
 	}
 	var grantPayload *adapterGrantPayload
 	if grant != nil {

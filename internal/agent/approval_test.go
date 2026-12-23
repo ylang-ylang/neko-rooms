@@ -1,12 +1,14 @@
 package agent
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
@@ -723,5 +725,528 @@ func TestListAllPendingRequestsAcrossRoomsAndPruning(t *testing.T) {
 	}
 	if len(after.Requests) != 1 || after.Requests[0].RequestID != second.RequestID {
 		t.Fatalf("expected only second request to remain after 10m expiry of first, got %+v", after.Requests)
+	}
+}
+
+func TestPollWaitDurationParsing(t *testing.T) {
+	cases := []struct {
+		query string
+		want  time.Duration
+	}{
+		{"", 0},
+		{"?wait=", 0},
+		{"?wait=0", 0},
+		{"?wait=-1", 0},
+		{"?wait=-999", 0},
+		{"?wait=abc", 0},
+		{"?wait=1.5", 0},
+		{"?wait=1", 1 * time.Second},
+		{"?wait=25", 25 * time.Second},
+		{"?wait=30", 30 * time.Second},
+		{"?wait=31", 30 * time.Second},
+		{"?wait=99999", 30 * time.Second},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, "http://example.test/rooms/stable/agent/requests/req1"+tc.query, nil)
+		if got := parsePollWaitDuration(req); got != tc.want {
+			t.Errorf("parsePollWaitDuration(%q) = %v, want %v", tc.query, got, tc.want)
+		}
+	}
+}
+
+func (h *harness) waitForWaiterCount(t *testing.T, requestID string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.manager.approvals.mu.Lock()
+		rec := h.manager.approvals.records[requestID]
+		got := 0
+		if rec != nil {
+			got = len(rec.waiters)
+		}
+		h.manager.approvals.mu.Unlock()
+		if got == want {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	h.manager.approvals.mu.Lock()
+	rec := h.manager.approvals.records[requestID]
+	got := 0
+	if rec != nil {
+		got = len(rec.waiters)
+	}
+	h.manager.approvals.mu.Unlock()
+	t.Fatalf("timed out waiting for waiter count %d on %s (got %d)", want, requestID, got)
+}
+
+func TestPollLongPollingWakeupsLimitsAndClientCancel(t *testing.T) {
+	h := newHarness(t, nil)
+	// Use a dedicated HTTP client with a longer timeout than long-poll waits.
+	longClient := &http.Client{Timeout: 35 * time.Second}
+
+	doPoll := func(ctx context.Context, path, token string) (*http.Response, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.server.URL+path, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		res, err := longClient.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(res.Body)
+		return res, body, err
+	}
+
+	// 1. Immediate return for omitted, 0, negative, and non-integer wait + Cache-Control: no-store.
+	created := h.createApproval(t, "stable", `{"label":"immediate-check"}`)
+	pollBase := "/rooms/stable/agent/requests/" + created.RequestID
+	for _, q := range []string{"", "?wait=", "?wait=0", "?wait=-5", "?wait=notanint"} {
+		start := time.Now()
+		res, body, err := doPoll(context.Background(), pollBase+q, created.PollToken)
+		if err != nil {
+			t.Fatalf("poll %q failed: %v", q, err)
+		}
+		if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+			t.Fatalf("poll %q blocked unexpectedly for %v", q, elapsed)
+		}
+		if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), `"status":"pending"`) {
+			t.Fatalf("poll %q unexpected response: status=%d cc=%q body=%s", q, res.StatusCode, res.Header.Get("Cache-Control"), body)
+		}
+	}
+
+	// Unauthorized ?wait=25 fails immediately with 401 and Cache-Control: no-store.
+	{
+		start := time.Now()
+		res, _, err := doPoll(context.Background(), pollBase+"?wait=25", "wrong-token")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) > 200*time.Millisecond || res.StatusCode != http.StatusUnauthorized || res.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("unauthorized long-poll unexpected: status=%d cc=%q elapsed=%v", res.StatusCode, res.Header.Get("Cache-Control"), time.Since(start))
+		}
+	}
+
+	// 2. Timeout (?wait=1) returns 200 pending with exact JSON and Cache-Control: no-store.
+	{
+		start := time.Now()
+		res, body, err := doPoll(context.Background(), pollBase+"?wait=1", created.PollToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		if elapsed < 900*time.Millisecond || elapsed > 2500*time.Millisecond {
+			t.Fatalf("?wait=1 elapsed %v, expected ~1s", elapsed)
+		}
+		if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("?wait=1 unexpected status=%d cc=%q body=%s", res.StatusCode, res.Header.Get("Cache-Control"), body)
+		}
+		var pendingResp struct {
+			Status              string `json:"status"`
+			RequestID           string `json:"request_id"`
+			UserCode            string `json:"user_code"`
+			PollIntervalSeconds int    `json:"poll_interval_seconds"`
+		}
+		if err := json.Unmarshal(body, &pendingResp); err != nil {
+			t.Fatal(err)
+		}
+		if pendingResp.Status != "pending" || pendingResp.RequestID != created.RequestID || pendingResp.UserCode != created.UserCode || pendingResp.PollIntervalSeconds != pollIntervalSeconds {
+			t.Fatalf("?wait=1 unexpected pending body: %s", body)
+		}
+	}
+
+	// 3. Fast (<50ms) wakeup on approve + immediate return on already-consumed terminal state.
+	{
+		type pollOut struct {
+			status int
+			cc     string
+			body   []byte
+			doneAt time.Time
+			err    error
+		}
+		outCh := make(chan pollOut, 1)
+		go func() {
+			res, body, err := doPoll(context.Background(), pollBase+"?wait=25", created.PollToken)
+			o := pollOut{body: body, doneAt: time.Now(), err: err}
+			if res != nil {
+				o.status = res.StatusCode
+				o.cc = res.Header.Get("Cache-Control")
+			}
+			outCh <- o
+		}()
+		h.waitForWaiterCount(t, created.RequestID, 1)
+
+		approvedAt := time.Now()
+		h.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+created.RequestID+"/approve", `{}`, "", http.StatusOK)
+
+		out := <-outCh
+		if out.err != nil {
+			t.Fatalf("approve long-poll failed: %v", out.err)
+		}
+		if latency := out.doneAt.Sub(approvedAt); latency > 50*time.Millisecond {
+			t.Fatalf("approve wakeup latency %v exceeded 50ms", latency)
+		}
+		if out.status != http.StatusOK || out.cc != "no-store" || !strings.Contains(string(out.body), `"status":"approved"`) || !strings.Contains(string(out.body), `"token":"`) {
+			t.Fatalf("unexpected approve wakeup response: status=%d cc=%q body=%s", out.status, out.cc, out.body)
+		}
+
+		// Already-consumed terminal state with ?wait=25 returns immediately with 410 consumed.
+		start := time.Now()
+		res, body, err := doPoll(context.Background(), pollBase+"?wait=25", created.PollToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) > 100*time.Millisecond || res.StatusCode != http.StatusGone || res.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), `"status":"consumed"`) {
+			t.Fatalf("terminal consumed ?wait=25 unexpected: status=%d cc=%q elapsed=%v body=%s", res.StatusCode, res.Header.Get("Cache-Control"), time.Since(start), body)
+		}
+	}
+
+	// 4. Already-approved terminal state with ?wait=25 returns immediately with one-time token pickup.
+	{
+		preApproved := h.createApproval(t, "stable", `{"label":"already-approved"}`)
+		h.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+preApproved.RequestID+"/approve", `{}`, "", http.StatusOK)
+		start := time.Now()
+		res, body, err := doPoll(context.Background(), "/rooms/stable/agent/requests/"+preApproved.RequestID+"?wait=25", preApproved.PollToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(start) > 100*time.Millisecond || res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), `"status":"approved"`) || !strings.Contains(string(body), `"token":"`) {
+			t.Fatalf("already-approved ?wait=25 unexpected: status=%d cc=%q elapsed=%v body=%s", res.StatusCode, res.Header.Get("Cache-Control"), time.Since(start), body)
+		}
+	}
+
+	// 5. Fast (<50ms) wakeup on deny.
+	{
+		toDeny := h.createApproval(t, "stable", `{"label":"deny-waiter"}`)
+		outCh := make(chan struct {
+			status int
+			cc     string
+			body   []byte
+			doneAt time.Time
+			err    error
+		}, 1)
+		go func() {
+			res, body, err := doPoll(context.Background(), "/rooms/stable/agent/requests/"+toDeny.RequestID+"?wait=25", toDeny.PollToken)
+			o := struct {
+				status int
+				cc     string
+				body   []byte
+				doneAt time.Time
+				err    error
+			}{body: body, doneAt: time.Now(), err: err}
+			if res != nil {
+				o.status = res.StatusCode
+				o.cc = res.Header.Get("Cache-Control")
+			}
+			outCh <- o
+		}()
+		h.waitForWaiterCount(t, toDeny.RequestID, 1)
+
+		deniedAt := time.Now()
+		h.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+toDeny.RequestID+"/deny", "", "", http.StatusNoContent)
+
+		out := <-outCh
+		if out.err != nil {
+			t.Fatalf("deny long-poll failed: %v", out.err)
+		}
+		if latency := out.doneAt.Sub(deniedAt); latency > 50*time.Millisecond {
+			t.Fatalf("deny wakeup latency %v exceeded 50ms", latency)
+		}
+		if out.status != http.StatusOK || out.cc != "no-store" || !strings.Contains(string(out.body), `"status":"denied"`) {
+			t.Fatalf("unexpected deny wakeup response: status=%d cc=%q body=%s", out.status, out.cc, out.body)
+		}
+	}
+
+	// 6. Fast (<50ms) wakeup on cancel/withdraw (DELETE).
+	{
+		toCancel := h.createApproval(t, "stable", `{"label":"cancel-waiter"}`)
+		outCh := make(chan struct {
+			status int
+			cc     string
+			body   []byte
+			doneAt time.Time
+			err    error
+		}, 1)
+		go func() {
+			res, body, err := doPoll(context.Background(), "/rooms/stable/agent/requests/"+toCancel.RequestID+"?wait=25", toCancel.PollToken)
+			o := struct {
+				status int
+				cc     string
+				body   []byte
+				doneAt time.Time
+				err    error
+			}{body: body, doneAt: time.Now(), err: err}
+			if res != nil {
+				o.status = res.StatusCode
+				o.cc = res.Header.Get("Cache-Control")
+			}
+			outCh <- o
+		}()
+		h.waitForWaiterCount(t, toCancel.RequestID, 1)
+
+		cancelledAt := time.Now()
+		h.request(t, "DELETE", "/rooms/stable/agent/requests/"+toCancel.RequestID, "", toCancel.PollToken, http.StatusOK)
+
+		out := <-outCh
+		if out.err != nil {
+			t.Fatalf("cancel long-poll failed: %v", out.err)
+		}
+		if latency := out.doneAt.Sub(cancelledAt); latency > 50*time.Millisecond {
+			t.Fatalf("cancel wakeup latency %v exceeded 50ms", latency)
+		}
+		if out.status != http.StatusGone || out.cc != "no-store" || !strings.Contains(string(out.body), `"status":"cancelled"`) {
+			t.Fatalf("unexpected cancel wakeup response: status=%d cc=%q body=%s", out.status, out.cc, out.body)
+		}
+	}
+
+	// 7. Fast wakeup on natural expiry while waiting in ?wait=25 (does NOT wait past expires_at).
+	{
+		h.manager.approvals.mu.Lock()
+		origTTL := h.manager.approvals.requestTTL
+		h.manager.approvals.requestTTL = 90 * time.Millisecond
+		h.manager.approvals.mu.Unlock()
+
+		toExpire := h.createApproval(t, "stable", `{"label":"expire-waiter"}`)
+
+		h.manager.approvals.mu.Lock()
+		h.manager.approvals.requestTTL = origTTL
+		h.manager.approvals.mu.Unlock()
+
+		res, body, err := doPoll(context.Background(), "/rooms/stable/agent/requests/"+toExpire.RequestID+"?wait=25", toExpire.PollToken)
+		if err != nil {
+			t.Fatalf("expire long-poll failed: %v", err)
+		}
+		if latency := time.Since(toExpire.ExpiresAt); latency > 50*time.Millisecond {
+			t.Fatalf("expire wakeup latency past expires_at was %v, exceeded 50ms", latency)
+		}
+		if res.StatusCode != http.StatusGone || res.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body), `"status":"expired"`) {
+			t.Fatalf("unexpected expire wakeup response: status=%d cc=%q body=%s", res.StatusCode, res.Header.Get("Cache-Control"), body)
+		}
+	}
+
+	// 8. Max 2 concurrent waiters per request_id (3rd falls back immediately),
+	//    client cancel frees slot, and 2 concurrent waiters on approve obey single-use pickup.
+	{
+		reqA := h.createApproval(t, "stable", `{"label":"concurrent-waiters"}`)
+		reqB := h.createApproval(t, "stable", `{"label":"separate-request"}`)
+		pathA := "/rooms/stable/agent/requests/" + reqA.RequestID + "?wait=25"
+		pathB := "/rooms/stable/agent/requests/" + reqB.RequestID + "?wait=25"
+
+		type waitResult struct {
+			status int
+			body   []byte
+			err    error
+		}
+
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		res1Ch := make(chan waitResult, 1)
+		go func() {
+			res, body, err := doPoll(ctx1, pathA, reqA.PollToken)
+			r := waitResult{body: body, err: err}
+			if res != nil {
+				r.status = res.StatusCode
+			}
+			res1Ch <- r
+		}()
+		h.waitForWaiterCount(t, reqA.RequestID, 1)
+
+		res2Ch := make(chan waitResult, 1)
+		go func() {
+			res, body, err := doPoll(context.Background(), pathA, reqA.PollToken)
+			r := waitResult{body: body, err: err}
+			if res != nil {
+				r.status = res.StatusCode
+			}
+			res2Ch <- r
+		}()
+		h.waitForWaiterCount(t, reqA.RequestID, 2)
+
+		// 3rd concurrent waiter on reqA MUST fall back immediately to 200 pending!
+		start3 := time.Now()
+		res3, body3, err3 := doPoll(context.Background(), pathA, reqA.PollToken)
+		if err3 != nil {
+			t.Fatalf("3rd waiter failed: %v", err3)
+		}
+		if time.Since(start3) > 100*time.Millisecond || res3.StatusCode != http.StatusOK || res3.Header.Get("Cache-Control") != "no-store" || !strings.Contains(string(body3), `"status":"pending"`) {
+			t.Fatalf("3rd waiter did not fall back immediately: status=%d cc=%q elapsed=%v body=%s", res3.StatusCode, res3.Header.Get("Cache-Control"), time.Since(start3), body3)
+		}
+
+		// A waiter on a different request_id (reqB) is unaffected by reqA's cap.
+		ctxB, cancelB := context.WithCancel(context.Background())
+		resBCh := make(chan waitResult, 1)
+		go func() {
+			res, body, err := doPoll(ctxB, pathB, reqB.PollToken)
+			r := waitResult{body: body, err: err}
+			if res != nil {
+				r.status = res.StatusCode
+			}
+			resBCh <- r
+		}()
+		h.waitForWaiterCount(t, reqB.RequestID, 1)
+		cancelB()
+		<-resBCh
+		h.waitForWaiterCount(t, reqB.RequestID, 0)
+
+		// Cancelling waiter 1 frees its slot immediately!
+		cancel1()
+		<-res1Ch
+		h.waitForWaiterCount(t, reqA.RequestID, 1)
+
+		// Now a new waiter 4 CAN register and block in the freed slot.
+		res4Ch := make(chan waitResult, 1)
+		go func() {
+			res, body, err := doPoll(context.Background(), pathA, reqA.PollToken)
+			r := waitResult{body: body, err: err}
+			if res != nil {
+				r.status = res.StatusCode
+			}
+			res4Ch <- r
+		}()
+		h.waitForWaiterCount(t, reqA.RequestID, 2)
+
+		// Approve reqA -> both waiter 2 and waiter 4 wake up; exactly ONE picks up token, the other gets 410 consumed!
+		h.request(t, "POST", "/manage/api/agent/rooms/stable/requests/"+reqA.RequestID+"/approve", `{}`, "", http.StatusOK)
+		r2 := <-res2Ch
+		r4 := <-res4Ch
+		if r2.err != nil || r4.err != nil {
+			t.Fatalf("concurrent waiters returned errors: r2=%v r4=%v", r2.err, r4.err)
+		}
+		approvedCount, consumedCount := 0, 0
+		for _, r := range []waitResult{r2, r4} {
+			if r.status == http.StatusOK && strings.Contains(string(r.body), `"status":"approved"`) && strings.Contains(string(r.body), `"token":"`) {
+				approvedCount++
+			} else if r.status == http.StatusGone && strings.Contains(string(r.body), `"status":"consumed"`) && !strings.Contains(string(r.body), `"token":`) {
+				consumedCount++
+			} else {
+				t.Fatalf("unexpected concurrent approve waiter result: status=%d body=%s", r.status, r.body)
+			}
+		}
+		if approvedCount != 1 || consumedCount != 1 {
+			t.Fatalf("expected exactly 1 approved pickup and 1 consumed, got approved=%d consumed=%d", approvedCount, consumedCount)
+		}
+		h.waitForWaiterCount(t, reqA.RequestID, 0)
+	}
+}
+
+func TestRequestMetadataValidationAndSensitiveKeys(t *testing.T) {
+	h := newHarness(t, nil)
+
+	// 1. Non-object metadata values rejected with 400 (and anti-enumeration preserved on nonexistent rooms).
+	h.rooms.mu.Lock()
+	callsBefore := len(h.rooms.calls)
+	h.rooms.mu.Unlock()
+	for _, bad := range []string{
+		`{"metadata":[]}`,
+		`{"metadata":[1,2,3]}`,
+		`{"metadata":"hello"}`,
+		`{"metadata":123}`,
+		`{"metadata":true}`,
+		`{"metadata":false}`,
+	} {
+		h.request(t, "POST", "/rooms/stable/agent/requests", bad, "", http.StatusBadRequest)
+		h.request(t, "POST", "/rooms/nonexistent-room-meta/agent/requests", bad, "", http.StatusBadRequest)
+	}
+
+	// 2. Forbidden sensitive keys rejected at top level, nested objects, and inside arrays.
+	forbiddenKeys := []string{
+		"poll_token", "POLL_TOKEN", "poll-token", "pollToken",
+		"api_key", "API-KEY", "apiKey", "apikey",
+		"token", "TOKEN",
+		"secret", "SECRET",
+		"password", "PASSWORD",
+		"passwd", "PASSWD",
+		"authorization", "Authorization",
+		"cookie", "Cookie", "Set-Cookie",
+		"access_token", "access-token", "accessToken",
+		"refresh_token", "refresh-token", "refreshToken",
+		"bearer", "Bearer",
+		"private_key", "private-key", "privateKey",
+		"client_secret", "client-secret", "clientSecret",
+		"custom_token", "custom-token", "authToken",
+		"webhook_secret", "webhook-secret", "mySecret",
+		"signing_key", "signing-key", "sessionKey",
+		"db_password", "db-password", "userPassword",
+	}
+	for _, key := range forbiddenKeys {
+		topBody := fmt.Sprintf(`{"metadata":{%q:"x"}}`, key)
+		h.request(t, "POST", "/rooms/stable/agent/requests", topBody, "", http.StatusBadRequest)
+
+		nestedBody := fmt.Sprintf(`{"metadata":{"wake":{"nested":{%q:"x"}}}}`, key)
+		h.request(t, "POST", "/rooms/stable/agent/requests", nestedBody, "", http.StatusBadRequest)
+
+		arrayBody := fmt.Sprintf(`{"metadata":{"items":[{"ok":true},{%q:"x"}]}}`, key)
+		h.request(t, "POST", "/rooms/stable/agent/requests", arrayBody, "", http.StatusBadRequest)
+	}
+
+	// 3. Size limit: 4097 bytes serialized metadata -> 400 Bad Request (NOT 413); exact 4096 bytes -> 201 Created.
+	// Compact form of {"a":"<N x's>"} has length 8 + N bytes.
+	over4K := `{"metadata":{"a":"` + strings.Repeat("x", maxMetadataBytes-8+1) + `"}}`
+	h.request(t, "POST", "/rooms/stable/agent/requests", over4K, "", http.StatusBadRequest)
+
+	h.rooms.mu.Lock()
+	callsAfter := len(h.rooms.calls)
+	h.rooms.mu.Unlock()
+	if callsAfter != callsBefore {
+		t.Fatal("invalid metadata requests queried room existence (enumeration leak)")
+	}
+
+	exact4K := `{"label":"exact-4k","metadata":{"a":"` + strings.Repeat("x", maxMetadataBytes-8) + `"}}`
+	createdExact := h.createApproval(t, "stable", exact4K)
+	if createdExact.RequestID == "" {
+		t.Fatal("expected exact 4096-byte metadata to succeed")
+	}
+
+	// 4. Backward compatibility: omitted, null, and empty {} metadata all succeed and omit metadata in listing.
+	rOmitted := h.createApproval(t, "stable", `{"label":"no-meta"}`)
+	rNull := h.createApproval(t, "stable", `{"label":"null-meta","metadata":null}`)
+	rEmpty := h.createApproval(t, "stable", `{"label":"empty-meta","metadata":{}}`)
+
+	// 5. Innocent keys (including words like monkey and bare key) are allowed and stored intact.
+	richMeta := `{
+		"label":"rich-meta",
+		"metadata":{
+			"wake":{"kind":"callback","target":"room-1","channel":"ops","thread":"t-1","agent":"helper"},
+			"sender":"user-1",
+			"session_id":"sess-42",
+			"callback":"https://example.test/cb",
+			"source":"cli",
+			"url":"https://example.test",
+			"version":4,
+			"ttl":300,
+			"reason":"debugging",
+			"label":"extra",
+			"monkey":"allowed",
+			"key":"routing-tag",
+			"tags":["a","b"]
+		}
+	}`
+	rRich := h.createApproval(t, "stable", richMeta)
+
+	listBody := h.request(t, "GET", "/manage/api/agent/rooms/stable/requests", "", "", http.StatusOK)
+	var listed struct {
+		Requests []PendingRequestMetadata `json:"requests"`
+	}
+	if err := json.Unmarshal(listBody, &listed); err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]PendingRequestMetadata, len(listed.Requests))
+	for _, item := range listed.Requests {
+		byID[item.RequestID] = item
+	}
+	for _, id := range []string{rOmitted.RequestID, rNull.RequestID, rEmpty.RequestID} {
+		if len(byID[id].Metadata) != 0 {
+			t.Fatalf("expected empty/omitted metadata for %s, got %+v", id, byID[id].Metadata)
+		}
+	}
+	if got := byID[rRich.RequestID].Metadata; got == nil || got["session_id"] != "sess-42" || got["monkey"] != "allowed" || got["key"] != "routing-tag" {
+		t.Fatalf("rich metadata not stored intact: %+v", got)
+	}
+	wake, ok := byID[rRich.RequestID].Metadata["wake"].(map[string]any)
+	if !ok || wake["kind"] != "callback" || wake["target"] != "room-1" {
+		t.Fatalf("nested wake metadata missing: %+v", byID[rRich.RequestID].Metadata)
 	}
 }

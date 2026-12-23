@@ -1,11 +1,14 @@
 package agent
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -19,15 +22,18 @@ import (
 )
 
 const (
-	defaultRequestTTL   = 10 * time.Minute
-	maxPickupTTL        = 2 * time.Minute
-	terminalRetention   = 5 * time.Minute
-	pollIntervalSeconds = 2
-	maxPendingPerRoom   = 5
-	maxPendingGlobal    = 32
-	maxRetainedTerminal = 128
-	maxRequestBodyBytes = 4096
-	maxLabelRunes       = 64
+	defaultRequestTTL    = 10 * time.Minute
+	maxPickupTTL         = 2 * time.Minute
+	terminalRetention    = 5 * time.Minute
+	pollIntervalSeconds  = 2
+	maxPendingPerRoom    = 5
+	maxPendingGlobal     = 32
+	maxRetainedTerminal  = 128
+	maxRequestBodyBytes  = 8192
+	maxMetadataBytes     = 4096
+	maxPollWaitSeconds   = 30
+	maxWaitersPerRequest = 2
+	maxLabelRunes        = 64
 )
 
 var (
@@ -52,14 +58,15 @@ const (
 
 // PendingRequestMetadata deliberately omits poll_token, its hash, and any pickup secret.
 type PendingRequestMetadata struct {
-	RequestID           string    `json:"request_id"`
-	UserCode            string    `json:"user_code"`
-	RoomName            string    `json:"room_name"`
-	Label               string    `json:"label"`
-	RequestedTTLSeconds int       `json:"requested_ttl_seconds"`
-	RequestedSliding    bool      `json:"requested_sliding"`
-	CreatedAt           time.Time `json:"created_at"`
-	ExpiresAt           time.Time `json:"expires_at"`
+	RequestID           string         `json:"request_id"`
+	UserCode            string         `json:"user_code"`
+	RoomName            string         `json:"room_name"`
+	Label               string         `json:"label"`
+	RequestedTTLSeconds int            `json:"requested_ttl_seconds"`
+	RequestedSliding    bool           `json:"requested_sliding"`
+	Metadata            map[string]any `json:"metadata,omitempty"`
+	CreatedAt           time.Time      `json:"created_at"`
+	ExpiresAt           time.Time      `json:"expires_at"`
 }
 
 type approvedPickup struct {
@@ -85,6 +92,7 @@ type approvalRecord struct {
 	label               string
 	requestedTTLSeconds int
 	requestedSliding    bool
+	customMetadata      map[string]any
 	roomBaseURL         string
 	approvalURL         string
 	pollTokenHash       [sha256.Size]byte
@@ -95,6 +103,7 @@ type approvalRecord struct {
 	expiryTimer         *time.Timer
 	expiryTimerGen      uint64
 	pickup              *approvedPickup
+	waiters             map[chan struct{}]struct{}
 }
 
 func (rec *approvalRecord) metadata() PendingRequestMetadata {
@@ -105,9 +114,160 @@ func (rec *approvalRecord) metadata() PendingRequestMetadata {
 		Label:               rec.label,
 		RequestedTTLSeconds: rec.requestedTTLSeconds,
 		RequestedSliding:    rec.requestedSliding,
+		Metadata:            cloneMetadataMap(rec.customMetadata),
 		CreatedAt:           rec.createdAt,
 		ExpiresAt:           rec.expiresAt,
 	}
+}
+
+func (rec *approvalRecord) notifyWaitersLocked() {
+	for ch := range rec.waiters {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func cloneJSONValue(v any) any {
+	switch typed := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(typed))
+		for k, val := range typed {
+			cp[k] = cloneJSONValue(val)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(typed))
+		for i, val := range typed {
+			cp[i] = cloneJSONValue(val)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func cloneMetadataMap(m map[string]any) map[string]any {
+	if len(m) == 0 {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = cloneJSONValue(v)
+	}
+	return cp
+}
+
+var (
+	forbiddenMetadataExactKeys = map[string]struct{}{
+		"polltoken":     {},
+		"apikey":        {},
+		"token":         {},
+		"secret":        {},
+		"password":      {},
+		"passwd":        {},
+		"authorization": {},
+		"cookie":        {},
+		"setcookie":     {},
+		"accesstoken":   {},
+		"refreshtoken":  {},
+		"bearer":        {},
+		"privatekey":    {},
+		"clientsecret":  {},
+	}
+
+	forbiddenMetadataSuffixes = []string{
+		"_token", "-token",
+		"_secret", "-secret",
+		"_key", "-key",
+		"_password", "-password",
+		"_passwd", "-passwd",
+	}
+
+	forbiddenMetadataCamelSuffixes = []string{
+		"Token",
+		"Secret",
+		"Key",
+		"Password",
+		"Passwd",
+	}
+
+	metadataKeyNormalizer = strings.NewReplacer("-", "", "_", "")
+)
+
+func isForbiddenMetadataKey(key string) bool {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	normalized := metadataKeyNormalizer.Replace(lower)
+	if _, forbidden := forbiddenMetadataExactKeys[normalized]; forbidden {
+		return true
+	}
+	for _, suffix := range forbiddenMetadataSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	for _, suffix := range forbiddenMetadataCamelSuffixes {
+		if len(trimmed) > len(suffix) && strings.HasSuffix(trimmed, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMetadataKeys(v any) error {
+	switch typed := v.(type) {
+	case map[string]any:
+		for k, child := range typed {
+			if isForbiddenMetadataKey(k) {
+				return fmt.Errorf("metadata contains forbidden sensitive key %q", k)
+			}
+			if err := validateMetadataKeys(child); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, elem := range typed {
+			if err := validateMetadataKeys(elem); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func parseAndValidateMetadata(raw json.RawMessage) (map[string]any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("metadata must be a JSON object")
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, errors.New("metadata must be a JSON object")
+	}
+	canonical, err := json.Marshal(obj)
+	if err != nil {
+		return nil, errors.New("metadata must be valid JSON")
+	}
+	if len(canonical) > maxMetadataBytes {
+		return nil, fmt.Errorf("metadata exceeds maximum size of %d bytes", maxMetadataBytes)
+	}
+	if err := validateMetadataKeys(obj); err != nil {
+		return nil, err
+	}
+	if len(obj) == 0 {
+		return nil, nil
+	}
+	return obj, nil
 }
 
 func (rec *approvalRecord) stopExpiryTimerLocked() {
@@ -177,6 +337,7 @@ func (s *approvalStore) schedulePendingExpiryTimerLocked(rec *approvalRecord, no
 				current.stopExpiryTimerLocked()
 				current.status = requestStatusExpired
 				current.retentionUntil = s.now().Add(terminalRetention)
+				current.notifyWaitersLocked()
 				meta := current.metadata()
 				expiredMeta = &meta
 				cb = s.onExpire
@@ -230,13 +391,14 @@ func generateUserCode() (string, error) {
 }
 
 func (s *approvalStore) create(roomName, rawLabel string, requestedTTL int, requestedSliding bool) (PendingRequestMetadata, string, int, error) {
-	return s.createWithURLs(roomName, rawLabel, requestedTTL, requestedSliding, "", "")
+	return s.createWithURLs(roomName, rawLabel, requestedTTL, requestedSliding, nil, "", "")
 }
 
 func (s *approvalStore) createWithURLs(
 	roomName, rawLabel string,
 	requestedTTL int,
 	requestedSliding bool,
+	customMetadata map[string]any,
 	roomBaseURL, approvalURL string,
 ) (PendingRequestMetadata, string, int, error) {
 	var random [48]byte
@@ -308,6 +470,7 @@ func (s *approvalStore) createWithURLs(
 		label:               label,
 		requestedTTLSeconds: requestedTTL,
 		requestedSliding:    requestedSliding,
+		customMetadata:      cloneMetadataMap(customMetadata),
 		roomBaseURL:         roomBaseURL,
 		approvalURL:         approvalURL,
 		pollTokenHash:       pollHash,
@@ -430,7 +593,7 @@ func (s *approvalStore) approve(
 	slidingOverride *bool,
 	cdpURL, roomURL string,
 	reg *registry,
-) (KeyMetadata, error) {
+) (KeyMetadata, map[string]any, error) {
 	return s.approveInternal(roomName, true, requestID, labelOverride, ttlOverride, slidingOverride, func(string, string) (string, string, error) {
 		return cdpURL, roomURL, nil
 	}, reg)
@@ -444,7 +607,8 @@ func (s *approvalStore) approveByID(
 	slidingOverride *bool,
 	resolveURLs func(roomName, storedRoomBaseURL string) (cdpURL, roomURL string, err error),
 ) (KeyMetadata, error) {
-	return s.approveInternal("", false, requestID, labelOverride, ttlOverride, slidingOverride, resolveURLs, reg)
+	meta, _, err := s.approveInternal("", false, requestID, labelOverride, ttlOverride, slidingOverride, resolveURLs, reg)
+	return meta, err
 }
 
 func (s *approvalStore) approveInternal(
@@ -455,11 +619,11 @@ func (s *approvalStore) approveInternal(
 	slidingOverride *bool,
 	resolveURLs func(roomName, storedRoomBaseURL string) (cdpURL, roomURL string, err error),
 	reg *registry,
-) (KeyMetadata, error) {
+) (KeyMetadata, map[string]any, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return KeyMetadata{}, errShutdown
+		return KeyMetadata{}, nil, errShutdown
 	}
 	now := s.now()
 	expired := s.pruneLocked(now)
@@ -468,25 +632,25 @@ func (s *approvalStore) approveInternal(
 	if rec == nil || (requireRoom && rec.roomName != roomName) {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, errRequestNotFound
+		return KeyMetadata{}, nil, errRequestNotFound
 	}
 	switch rec.status {
 	case requestStatusExpired:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, errRequestExpired
+		return KeyMetadata{}, nil, errRequestExpired
 	case requestStatusPending:
 	default:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, errRequestNotActive
+		return KeyMetadata{}, nil, errRequestNotActive
 	}
 
 	cdpURL, roomURL, err := resolveURLs(rec.roomName, rec.roomBaseURL)
 	if err != nil {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, err
+		return KeyMetadata{}, nil, err
 	}
 
 	effectiveLabel := rec.label
@@ -509,7 +673,7 @@ func (s *approvalStore) approveInternal(
 	if err != nil {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, err
+		return KeyMetadata{}, nil, err
 	}
 
 	rec.stopExpiryTimerLocked()
@@ -533,26 +697,29 @@ func (s *approvalStore) approveInternal(
 	rec.label = metadata.Label
 	rec.status = requestStatusApproved
 	rec.pickup = pickup
+	customMeta := cloneMetadataMap(rec.customMetadata)
 	s.schedulePickupTimerLocked(rec, pickup, now)
+	rec.notifyWaitersLocked()
 	s.mu.Unlock()
 
 	s.notifyExpired(expired)
-	return metadata, nil
+	return metadata, customMeta, nil
 }
 
-func (s *approvalStore) deny(roomName, requestID string) error {
+func (s *approvalStore) deny(roomName, requestID string) (map[string]any, error) {
 	return s.denyInternal(roomName, true, requestID)
 }
 
 func (s *approvalStore) denyByID(requestID string) error {
-	return s.denyInternal("", false, requestID)
+	_, err := s.denyInternal("", false, requestID)
+	return err
 }
 
-func (s *approvalStore) denyInternal(roomName string, requireRoom bool, requestID string) error {
+func (s *approvalStore) denyInternal(roomName string, requireRoom bool, requestID string) (map[string]any, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return errShutdown
+		return nil, errShutdown
 	}
 	now := s.now()
 	expired := s.pruneLocked(now)
@@ -561,26 +728,28 @@ func (s *approvalStore) denyInternal(roomName string, requireRoom bool, requestI
 	if rec == nil || (requireRoom && rec.roomName != roomName) {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return errRequestNotFound
+		return nil, errRequestNotFound
 	}
 	switch rec.status {
 	case requestStatusExpired:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return errRequestExpired
+		return nil, errRequestExpired
 	case requestStatusPending:
 	default:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return errRequestNotActive
+		return nil, errRequestNotActive
 	}
 	rec.stopExpiryTimerLocked()
 	rec.status = requestStatusDenied
 	rec.retentionUntil = now.Add(terminalRetention)
+	customMeta := cloneMetadataMap(rec.customMetadata)
+	rec.notifyWaitersLocked()
 	s.mu.Unlock()
 
 	s.notifyExpired(expired)
-	return nil
+	return customMeta, nil
 }
 
 type pollResult struct {
@@ -591,6 +760,7 @@ type pollResult struct {
 	label               string
 	requestedTTLSeconds int
 	requestedSliding    bool
+	metadata            map[string]any
 	approvalURL         string
 	keyID               string
 	cdpURL              string
@@ -625,6 +795,86 @@ func (s *approvalStore) authenticate(roomName, requestID, pollToken string) erro
 	return nil
 }
 
+func (s *approvalStore) pollRecordLocked(rec *approvalRecord, now time.Time, reg *registry) pollResult {
+	switch rec.status {
+	case requestStatusPending:
+		return pollResult{
+			status:              requestStatusPending,
+			requestID:           rec.id,
+			userCode:            rec.userCode,
+			roomName:            rec.roomName,
+			label:               rec.label,
+			requestedTTLSeconds: rec.requestedTTLSeconds,
+			requestedSliding:    rec.requestedSliding,
+			approvalURL:         rec.approvalURL,
+			expiresAt:           rec.expiresAt,
+		}
+	case requestStatusDenied:
+		// Mark consumed after reporting so subsequent polls receive 410 Gone.
+		rec.status = requestStatusConsumed
+		rec.retentionUntil = now.Add(terminalRetention)
+		return pollResult{
+			status:    requestStatusDenied,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}
+	case requestStatusApproved:
+		pickup := rec.pickup
+		if pickup == nil || !reg.hasKey(pickup.keyID) {
+			rec.wipePickupLocked()
+			rec.status = requestStatusExpired
+			rec.retentionUntil = now.Add(terminalRetention)
+			return pollResult{
+				status:    requestStatusExpired,
+				requestID: rec.id,
+				roomName:  rec.roomName,
+				label:     rec.label,
+			}
+		}
+		res := pollResult{
+			status:       requestStatusApproved,
+			requestID:    rec.id,
+			roomName:     rec.roomName,
+			keyID:        pickup.keyID,
+			label:        pickup.label,
+			cdpURL:       pickup.cdpURL,
+			roomURL:      pickup.roomURL,
+			token:        pickup.token,
+			expiresAt:    pickup.expiresAt,
+			ttlSeconds:   pickup.ttlSeconds,
+			sliding:      pickup.sliding,
+			instructions: pickup.instructions,
+		}
+		// One-time pickup: wipe raw token immediately and mark consumed.
+		rec.wipePickupLocked()
+		rec.status = requestStatusConsumed
+		rec.retentionUntil = now.Add(terminalRetention)
+		return res
+	case requestStatusCancelled:
+		return pollResult{
+			status:    requestStatusCancelled,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}
+	case requestStatusExpired:
+		return pollResult{
+			status:    requestStatusExpired,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}
+	default:
+		return pollResult{
+			status:    requestStatusConsumed,
+			requestID: rec.id,
+			roomName:  rec.roomName,
+			label:     rec.label,
+		}
+	}
+}
+
 func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registry) (pollResult, error) {
 	if pollToken == "" {
 		return pollResult{}, errUnauthorized
@@ -646,87 +896,95 @@ func (s *approvalStore) poll(roomName, requestID, pollToken string, reg *registr
 		return pollResult{}, errUnauthorized
 	}
 
-	var res pollResult
-	switch rec.status {
-	case requestStatusPending:
-		res = pollResult{
-			status:              requestStatusPending,
-			requestID:           rec.id,
-			userCode:            rec.userCode,
-			roomName:            rec.roomName,
-			label:               rec.label,
-			requestedTTLSeconds: rec.requestedTTLSeconds,
-			requestedSliding:    rec.requestedSliding,
-			approvalURL:         rec.approvalURL,
-			expiresAt:           rec.expiresAt,
-		}
-	case requestStatusDenied:
-		// Mark consumed after reporting so subsequent polls receive 410 Gone.
-		rec.status = requestStatusConsumed
-		rec.retentionUntil = now.Add(terminalRetention)
-		res = pollResult{
-			status:    requestStatusDenied,
-			requestID: rec.id,
-			roomName:  rec.roomName,
-			label:     rec.label,
-		}
-	case requestStatusApproved:
-		pickup := rec.pickup
-		if pickup == nil || !reg.hasKey(pickup.keyID) {
-			rec.wipePickupLocked()
-			rec.status = requestStatusExpired
-			rec.retentionUntil = now.Add(terminalRetention)
-			res = pollResult{
-				status:    requestStatusExpired,
-				requestID: rec.id,
-				roomName:  rec.roomName,
-				label:     rec.label,
-			}
-		} else {
-			res = pollResult{
-				status:       requestStatusApproved,
-				requestID:    rec.id,
-				roomName:     rec.roomName,
-				keyID:        pickup.keyID,
-				label:        pickup.label,
-				cdpURL:       pickup.cdpURL,
-				roomURL:      pickup.roomURL,
-				token:        pickup.token,
-				expiresAt:    pickup.expiresAt,
-				ttlSeconds:   pickup.ttlSeconds,
-				sliding:      pickup.sliding,
-				instructions: pickup.instructions,
-			}
-			// One-time pickup: wipe raw token immediately and mark consumed.
-			rec.wipePickupLocked()
-			rec.status = requestStatusConsumed
-			rec.retentionUntil = now.Add(terminalRetention)
-		}
-	case requestStatusCancelled:
-		res = pollResult{
-			status:    requestStatusCancelled,
-			requestID: rec.id,
-			roomName:  rec.roomName,
-			label:     rec.label,
-		}
-	case requestStatusExpired:
-		res = pollResult{
-			status:    requestStatusExpired,
-			requestID: rec.id,
-			roomName:  rec.roomName,
-			label:     rec.label,
-		}
-	default:
-		res = pollResult{
-			status:    requestStatusConsumed,
-			requestID: rec.id,
-			roomName:  rec.roomName,
-			label:     rec.label,
-		}
-	}
+	res := s.pollRecordLocked(rec, now, reg)
 	s.mu.Unlock()
 	s.notifyExpired(expired)
 	return res, nil
+}
+
+func (s *approvalStore) pollWait(ctx context.Context, roomName, requestID, pollToken string, wait time.Duration, reg *registry) (pollResult, error) {
+	if wait <= 0 {
+		return s.poll(roomName, requestID, pollToken, reg)
+	}
+	if pollToken == "" {
+		return pollResult{}, errUnauthorized
+	}
+	tokenHash := sha256.Sum256([]byte(pollToken))
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return pollResult{}, errUnauthorized
+	}
+	now := s.now()
+	expired := s.pruneLocked(now)
+
+	rec := s.records[requestID]
+	if rec == nil || rec.roomName != roomName || subtle.ConstantTimeCompare(rec.pollTokenHash[:], tokenHash[:]) != 1 {
+		s.mu.Unlock()
+		s.notifyExpired(expired)
+		return pollResult{}, errUnauthorized
+	}
+
+	// Terminal states and saturated waiter slots return immediately without blocking.
+	if rec.status != requestStatusPending || len(rec.waiters) >= maxWaitersPerRequest {
+		res := s.pollRecordLocked(rec, now, reg)
+		s.mu.Unlock()
+		s.notifyExpired(expired)
+		return res, nil
+	}
+
+	remaining := rec.expiresAt.Sub(now)
+	if remaining <= 0 {
+		res := s.pollRecordLocked(rec, now, reg)
+		s.mu.Unlock()
+		s.notifyExpired(expired)
+		return res, nil
+	}
+
+	effectiveWait := wait
+	if remaining < effectiveWait {
+		// Allow expiryTimer to fire first; backstop slightly past expiresAt so re-poll observes expired.
+		effectiveWait = remaining + 10*time.Millisecond
+		if effectiveWait > wait {
+			effectiveWait = wait
+		}
+	}
+
+	if rec.waiters == nil {
+		rec.waiters = make(map[chan struct{}]struct{}, maxWaitersPerRequest)
+	}
+	ch := make(chan struct{}, 1)
+	rec.waiters[ch] = struct{}{}
+	s.mu.Unlock()
+	s.notifyExpired(expired)
+
+	unregister := func() {
+		s.mu.Lock()
+		if rec.waiters != nil {
+			delete(rec.waiters, ch)
+		}
+		s.mu.Unlock()
+	}
+	defer unregister()
+
+	timer := time.NewTimer(effectiveWait)
+	defer timer.Stop()
+
+	select {
+	case <-ch:
+	case <-timer.C:
+	case <-ctx.Done():
+		return pollResult{}, ctx.Err()
+	}
+
+	// Do not consume a one-time approval pickup if the client already disconnected.
+	if ctx.Err() != nil {
+		return pollResult{}, ctx.Err()
+	}
+
+	unregister()
+	return s.poll(roomName, requestID, pollToken, reg)
 }
 
 func (s *approvalStore) cancel(roomName, requestID, pollToken string, reg *registry) (pollResult, bool, error) {
@@ -757,12 +1015,14 @@ func (s *approvalStore) cancel(roomName, requestID, pollToken string, reg *regis
 		rec.stopExpiryTimerLocked()
 		rec.status = requestStatusCancelled
 		rec.retentionUntil = now.Add(terminalRetention)
+		rec.notifyWaitersLocked()
 		transitioned = true
 		res = pollResult{
 			status:    requestStatusCancelled,
 			requestID: rec.id,
 			roomName:  rec.roomName,
 			label:     rec.label,
+			metadata:  cloneMetadataMap(rec.customMetadata),
 		}
 	case requestStatusApproved:
 		pickup := rec.pickup
@@ -846,6 +1106,7 @@ func (s *approvalStore) updatePending(
 			label:               rec.label,
 			requestedTTLSeconds: rec.requestedTTLSeconds,
 			requestedSliding:    rec.requestedSliding,
+			metadata:            cloneMetadataMap(rec.customMetadata),
 			approvalURL:         rec.approvalURL,
 			expiresAt:           rec.expiresAt,
 		}
@@ -933,6 +1194,7 @@ func (s *approvalStore) shutdown() {
 	for id, rec := range s.records {
 		rec.stopExpiryTimerLocked()
 		rec.wipePickupLocked()
+		rec.notifyWaitersLocked()
 		delete(s.records, id)
 	}
 }
@@ -960,6 +1222,7 @@ func (s *approvalStore) pruneLocked(now time.Time) []PendingRequestMetadata {
 				rec.stopExpiryTimerLocked()
 				rec.status = requestStatusExpired
 				rec.retentionUntil = now.Add(terminalRetention)
+				rec.notifyWaitersLocked()
 				expiredPending = append(expiredPending, rec.metadata())
 				terminal = append(terminal, rec)
 			}
@@ -968,12 +1231,14 @@ func (s *approvalStore) pruneLocked(now time.Time) []PendingRequestMetadata {
 				rec.wipePickupLocked()
 				rec.status = requestStatusExpired
 				rec.retentionUntil = now.Add(terminalRetention)
+				rec.notifyWaitersLocked()
 				terminal = append(terminal, rec)
 			}
 		default:
 			if !now.Before(rec.retentionUntil) {
 				rec.stopExpiryTimerLocked()
 				rec.wipePickupLocked()
+				rec.notifyWaitersLocked()
 				delete(s.records, id)
 			} else {
 				terminal = append(terminal, rec)
@@ -987,6 +1252,7 @@ func (s *approvalStore) pruneLocked(now time.Time) []PendingRequestMetadata {
 		for _, rec := range terminal[:len(terminal)-maxRetainedTerminal] {
 			rec.stopExpiryTimerLocked()
 			rec.wipePickupLocked()
+			rec.notifyWaitersLocked()
 			delete(s.records, rec.id)
 		}
 	}

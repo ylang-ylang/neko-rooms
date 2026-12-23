@@ -123,7 +123,7 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 	}
 	m.registry = reg
 	m.approvals = newApprovalStoreWithHooks(func(meta PendingRequestMetadata) {
-		m.emitRequestResolved(meta.RequestID, "expired", "system", "Request expired", nil)
+		m.emitRequestResolved(meta.RequestID, "expired", "system", "Request expired", nil, meta.Metadata)
 	})
 	return m, nil
 }
@@ -306,7 +306,7 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	requestID := chi.URLParam(r, "requestID")
 	roomViewerURL := m.viewerURLFromRoomBase(base, room)
-	metadata, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), roomViewerURL, m.registry)
+	metadata, reqMetadata, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), roomViewerURL, m.registry)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -320,7 +320,7 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	m.emitRequestResolved(requestID, "approved", "web-admin", "Approved on service UI", &metadata)
+	m.emitRequestResolved(requestID, "approved", "web-admin", "Approved on service UI", &metadata, reqMetadata)
 	writeJSON(w, http.StatusOK, metadata)
 }
 
@@ -330,7 +330,7 @@ func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestID := chi.URLParam(r, "requestID")
-	err := m.approvals.deny(room, requestID)
+	reqMetadata, err := m.approvals.deny(room, requestID)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -344,7 +344,7 @@ func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	m.emitRequestResolved(requestID, "denied", "web-admin", "Denied on service UI", nil)
+	m.emitRequestResolved(requestID, "denied", "web-admin", "Denied on service UI", nil, reqMetadata)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -372,16 +372,18 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	label := ""
 	requestedTTL := defaultTTLSeconds
 	requestedSliding := false
+	var customMetadata map[string]any
 	if len(bytes.TrimSpace(raw)) > 0 {
 		var payload *struct {
 			Label      string          `json:"label"`
 			TTLSeconds json.RawMessage `json:"ttl_seconds"`
 			Sliding    json.RawMessage `json:"sliding"`
+			Metadata   json.RawMessage `json:"metadata"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&payload); err != nil || payload == nil {
-			http.Error(w, "expected a JSON object with optional label, ttl_seconds and sliding", http.StatusBadRequest)
+			http.Error(w, "expected a JSON object with optional label, ttl_seconds, sliding and metadata", http.StatusBadRequest)
 			return
 		}
 		var extra any
@@ -405,6 +407,14 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 			}
 			requestedSliding = sliding
 		}
+		if payload.Metadata != nil {
+			parsedMeta, err := parseAndValidateMetadata(payload.Metadata)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			customMetadata = parsedMeta
+		}
 		label = payload.Label
 	}
 	base, err := m.roomURL(r, room)
@@ -414,7 +424,7 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	approvalLink := m.approvalURLFromRoomBase(base, room)
 	roomViewerURL := m.viewerURLFromRoomBase(base, room)
-	meta, pollToken, retryAfter, err := m.approvals.createWithURLs(room, label, requestedTTL, requestedSliding, base.String(), approvalLink)
+	meta, pollToken, retryAfter, err := m.approvals.createWithURLs(room, label, requestedTTL, requestedSliding, customMetadata, base.String(), approvalLink)
 	if err != nil {
 		if errors.Is(err, errTooManyRequests) {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -473,7 +483,23 @@ func (m *Manager) handleRequestItem(w http.ResponseWriter, r *http.Request, requ
 	}
 }
 
+func parsePollWaitDuration(r *http.Request) time.Duration {
+	raw := strings.TrimSpace(r.URL.Query().Get("wait"))
+	if raw == "" {
+		return 0
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil || seconds <= 0 {
+		return 0
+	}
+	if seconds > maxPollWaitSeconds {
+		seconds = maxPollWaitSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requestID string) {
+	w.Header().Set("Cache-Control", "no-store")
 	pollToken, ok := extractBearerToken(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
@@ -481,8 +507,12 @@ func (m *Manager) handlePollRequest(w http.ResponseWriter, r *http.Request, requ
 		return
 	}
 	room := chi.URLParam(r, "roomName")
-	res, err := m.approvals.poll(room, requestID, pollToken, m.registry)
+	wait := parsePollWaitDuration(r)
+	res, err := m.approvals.pollWait(r.Context(), room, requestID, pollToken, wait, m.registry)
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, errUnauthorized.Error(), http.StatusUnauthorized)
 		return
@@ -670,6 +700,7 @@ func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, re
 			Label:               res.label,
 			RequestedTTLSeconds: res.requestedTTLSeconds,
 			RequestedSliding:    res.requestedSliding,
+			Metadata:            res.metadata,
 			ExpiresAt:           res.expiresAt,
 		}, m.serviceWebURL(r, res.roomName, res.approvalURL))
 		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, requestStatusPending)
@@ -769,7 +800,7 @@ func (m *Manager) handleCancelRequest(w http.ResponseWriter, r *http.Request, re
 	statusCode := http.StatusGone
 	if transitioned {
 		statusCode = http.StatusOK
-		m.emitRequestResolved(res.requestID, "cancelled", "requester", "Cancelled by requester", nil)
+		m.emitRequestResolved(res.requestID, "cancelled", "requester", "Cancelled by requester", nil, res.metadata)
 	}
 	writeJSON(w, statusCode, struct {
 		Status        requestStatus `json:"status"`

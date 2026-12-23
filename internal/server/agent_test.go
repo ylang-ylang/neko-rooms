@@ -721,3 +721,90 @@ func TestUnifiedRoomPathRoutingAndSilentLegacyCompat(t *testing.T) {
 		t.Fatalf("PathPrefix=/ GET /stable/ failed: %d %q", wRootUI.Code, wRootUI.Header().Get("X-Room-Proxy-Path"))
 	}
 }
+
+func TestLongPollAndMetadataOnCanonicalAndLegacyRoutes(t *testing.T) {
+	rooms := agentTestRooms{}
+	agentManager, err := agent.NewWithOptions(rooms, agent.Options{
+		PublicURL:       "https://neko.example.test/room/",
+		AdminPathPrefix: "/manage",
+		RoomPathPrefix:  "/room/",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agentManager.Shutdown()
+
+	manager := New(api.New(rooms, nil, agentManager), &config.Room{PathPrefix: "/room"}, &config.Server{
+		Admin: config.Admin{PathPrefix: "/manage", Username: "native-admin", Password: "native-password"},
+	}, http.NotFoundHandler(), agentManager)
+
+	srv := httptest.NewServer(manager.router)
+	defer srv.Close()
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	for _, prefix := range []string{"/room/stable", "/rooms/stable"} {
+		t.Run(prefix, func(t *testing.T) {
+			createResp, err := client.Post(
+				srv.URL+prefix+"/agent/requests",
+				"application/json",
+				strings.NewReader(`{"label":"bot: route-check","metadata":{"source":"test","wake":{"target":"chan"}}}`),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var created struct {
+				RequestID string `json:"request_id"`
+				PollToken string `json:"poll_token"`
+			}
+			if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+				t.Fatal(err)
+			}
+			createResp.Body.Close()
+			if createResp.StatusCode != http.StatusCreated {
+				t.Fatalf("POST %s/agent/requests failed: %d", prefix, createResp.StatusCode)
+			}
+
+			type pollResult struct {
+				code int
+				cc   string
+				body string
+				err  error
+			}
+			done := make(chan pollResult, 1)
+			go func() {
+				req, _ := http.NewRequest(http.MethodGet, srv.URL+prefix+"/agent/requests/"+created.RequestID+"?wait=25", nil)
+				req.Header.Set("Authorization", "Bearer "+created.PollToken)
+				resp, err := client.Do(req)
+				if err != nil {
+					done <- pollResult{err: err}
+					return
+				}
+				defer resp.Body.Close()
+				var raw map[string]any
+				_ = json.NewDecoder(resp.Body).Decode(&raw)
+				b, _ := json.Marshal(raw)
+				done <- pollResult{code: resp.StatusCode, cc: resp.Header.Get("Cache-Control"), body: string(b)}
+			}()
+
+			time.Sleep(25 * time.Millisecond)
+			approveReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/manage/api/agent/rooms/stable/requests/"+created.RequestID+"/approve", strings.NewReader(`{}`))
+			approveReq.SetBasicAuth("native-admin", "native-password")
+			approveResp, err := client.Do(approveReq)
+			if err != nil {
+				t.Fatal(err)
+			}
+			approveResp.Body.Close()
+			if approveResp.StatusCode != http.StatusOK {
+				t.Fatalf("approve failed: %d", approveResp.StatusCode)
+			}
+
+			got := <-done
+			if got.err != nil {
+				t.Fatalf("long-poll failed: %v", got.err)
+			}
+			if got.code != http.StatusOK || got.cc != "no-store" || !strings.Contains(got.body, `"status":"approved"`) || !strings.Contains(got.body, `"token":"`) {
+				t.Fatalf("unexpected long-poll response on %s: code=%d cc=%q body=%s", prefix, got.code, got.cc, got.body)
+			}
+		})
+	}
+}

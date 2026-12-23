@@ -1539,3 +1539,242 @@ func TestApprovalAdapterPromptEndpoint(t *testing.T) {
 		}
 	})
 }
+
+func TestApprovalAdapterMetadataPassthroughAndLongPollWakeup(t *testing.T) {
+	secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("metadata-passthrough-test-32byte"))
+	hub := newFakeApprovalHub(t, secret, "neko")
+	h := newAdapterHarness(t, "https://neko.example.test/rooms/", hub.server.URL, "neko", secret)
+
+	// 1. Request WITHOUT metadata omits "metadata" from request.created and GET /approval-adapter/v1/requests.
+	cNoMeta, err := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(`{"label":"bot0: plain"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var noMetaCreated struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(readBody(t, cNoMeta), &noMetaCreated); err != nil {
+		t.Fatal(err)
+	}
+	evtNoMeta := hub.waitEvent(t, "request.created", 2*time.Second)
+	if strings.Contains(string(evtNoMeta.RawBody), `"metadata"`) {
+		t.Fatalf("expected no metadata key when omitted, got: %s", evtNoMeta.RawBody)
+	}
+	listNoMetaResp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "")
+	listNoMetaRaw := readBody(t, listNoMetaResp)
+	if listNoMetaResp.StatusCode != http.StatusOK || strings.Contains(string(listNoMetaRaw), `"metadata"`) {
+		t.Fatalf("expected no metadata key in GET /requests when omitted, got %d: %s", listNoMetaResp.StatusCode, listNoMetaRaw)
+	}
+
+	// 2. Request WITH nested metadata propagates through request.created, GET /requests, request.updated, and adapter approve wakes ?wait=25 in <50ms!
+	createBody := `{"label":"bot1: inspect","ttl_seconds":1800,"sliding":true,"metadata":{"wake":{"kind":"webhook","target":"ops","thread":"t-9"},"source":"cli","version":4}}`
+	cMeta, err := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(createBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaRaw := readBody(t, cMeta)
+	if cMeta.StatusCode != http.StatusCreated {
+		t.Fatalf("create with metadata failed: %d %s", cMeta.StatusCode, metaRaw)
+	}
+	var metaCreated struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(metaRaw, &metaCreated); err != nil {
+		t.Fatal(err)
+	}
+
+	assertMetadata := func(where string, m map[string]any, raw []byte, forbiddenSecrets ...string) {
+		t.Helper()
+		for _, sec := range forbiddenSecrets {
+			if sec != "" && strings.Contains(string(raw), sec) {
+				t.Fatalf("CRITICAL: secret leaked in %s", where)
+			}
+		}
+		if m == nil || m["source"] != "cli" || m["version"] != float64(4) {
+			t.Fatalf("%s missing top-level metadata: %+v (raw=%s)", where, m, raw)
+		}
+		wake, ok := m["wake"].(map[string]any)
+		if !ok || wake["kind"] != "webhook" || wake["target"] != "ops" || wake["thread"] != "t-9" {
+			t.Fatalf("%s missing nested wake metadata: %+v (raw=%s)", where, m, raw)
+		}
+	}
+
+	evtCreated := hub.waitEvent(t, "request.created", 2*time.Second)
+	if evtCreated.Event.Request == nil || evtCreated.Event.Request.RequestID != metaCreated.RequestID {
+		t.Fatalf("unexpected request.created: %s", evtCreated.RawBody)
+	}
+	assertMetadata("request.created", evtCreated.Event.Request.Metadata, evtCreated.RawBody, metaCreated.PollToken)
+
+	// GET /approval-adapter/v1/requests?status=pending includes request.metadata without poll_token.
+	listResp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "")
+	listRaw := readBody(t, listResp)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /requests failed: %d %s", listResp.StatusCode, listRaw)
+	}
+	var listed struct {
+		OK       bool                         `json:"ok"`
+		Requests []adapterRequestEventPayload `json:"requests"`
+	}
+	if err := json.Unmarshal(listRaw, &listed); err != nil || !listed.OK {
+		t.Fatalf("decode GET /requests failed: %v %s", err, listRaw)
+	}
+	var found *adapterRequestEventPayload
+	for i := range listed.Requests {
+		if listed.Requests[i].RequestID == metaCreated.RequestID {
+			found = &listed.Requests[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("created request %s not found in GET /requests: %s", metaCreated.RequestID, listRaw)
+	}
+	assertMetadata("GET /approval-adapter/v1/requests", found.Metadata, listRaw, metaCreated.PollToken)
+
+	// PATCH pending request -> request.updated preserves metadata.
+	patchReq, _ := http.NewRequest(http.MethodPatch, h.server.URL+"/rooms/stable/agent/requests/"+metaCreated.RequestID, strings.NewReader(`{"label":"bot1: updated"}`))
+	patchReq.Header.Set("Authorization", "Bearer "+metaCreated.PollToken)
+	patchResp, err := h.client.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, patchResp)
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH pending request failed: %d", patchResp.StatusCode)
+	}
+	evtUpdated := hub.waitEvent(t, "request.updated", 2*time.Second)
+	assertMetadata("request.updated", evtUpdated.Event.Request.Metadata, evtUpdated.RawBody, metaCreated.PollToken)
+
+	// Long-poll ?wait=25 wakes up in <50ms when Hub approves via /approval-adapter/v1/requests/{id}/approve!
+	longClient := &http.Client{Timeout: 35 * time.Second}
+	type pollOut struct {
+		status int
+		cc     string
+		body   []byte
+		doneAt time.Time
+		err    error
+	}
+	pollCh := make(chan pollOut, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, h.server.URL+"/rooms/stable/agent/requests/"+metaCreated.RequestID+"?wait=25", nil)
+		req.Header.Set("Authorization", "Bearer "+metaCreated.PollToken)
+		resp, err := longClient.Do(req)
+		o := pollOut{doneAt: time.Now(), err: err}
+		if resp != nil {
+			o.status = resp.StatusCode
+			o.cc = resp.Header.Get("Cache-Control")
+			o.body, _ = io.ReadAll(resp.Body)
+			resp.Body.Close()
+		}
+		pollCh <- o
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		h.manager.approvals.mu.Lock()
+		rec := h.manager.approvals.records[metaCreated.RequestID]
+		n := 0
+		if rec != nil {
+			n = len(rec.waiters)
+		}
+		h.manager.approvals.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	approvedAt := time.Now()
+	approveResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+metaCreated.RequestID+"/approve", `{"idempotency_key":"op:meta-approve"}`, time.Now().UTC(), "")
+	approveRaw := readBody(t, approveResp)
+	if approveResp.StatusCode != http.StatusOK {
+		t.Fatalf("adapter approve failed: %d %s", approveResp.StatusCode, approveRaw)
+	}
+	out := <-pollCh
+	if out.err != nil {
+		t.Fatalf("long-poll failed: %v", out.err)
+	}
+	if latency := out.doneAt.Sub(approvedAt); latency > 50*time.Millisecond {
+		t.Fatalf("adapter approve wakeup latency %v exceeded 50ms", latency)
+	}
+	var pickup struct {
+		Status string `json:"status"`
+		Token  string `json:"token"`
+	}
+	if err := json.Unmarshal(out.body, &pickup); err != nil {
+		t.Fatal(err)
+	}
+	if out.status != http.StatusOK || out.cc != "no-store" || pickup.Status != "approved" || pickup.Token == "" {
+		t.Fatalf("unexpected long-poll pickup: status=%d cc=%q body=%s", out.status, out.cc, out.body)
+	}
+	if strings.Contains(string(approveRaw), pickup.Token) {
+		t.Fatal("CRITICAL: bearer token leaked in adapter approve response")
+	}
+
+	// 3. Web UI approve, Web UI deny, requester cancel, and expiry all include request.metadata in request.resolved without leaking secrets.
+	cWebApprove, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(createBody))
+	var webApproveReq struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	_ = json.Unmarshal(readBody(t, cWebApprove), &webApproveReq)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+
+	waResp, _ := h.client.Post(h.server.URL+"/manage/api/agent/rooms/stable/requests/"+webApproveReq.RequestID+"/approve", "application/json", strings.NewReader(`{}`))
+	readBody(t, waResp)
+	evtWebApproved := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	pollWA, _ := http.NewRequest(http.MethodGet, h.server.URL+"/rooms/stable/agent/requests/"+webApproveReq.RequestID, nil)
+	pollWA.Header.Set("Authorization", "Bearer "+webApproveReq.PollToken)
+	pollWAResp, _ := h.client.Do(pollWA)
+	var waPickup struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(readBody(t, pollWAResp), &waPickup)
+	assertMetadata("request.resolved(approved)", evtWebApproved.Event.Request.Metadata, evtWebApproved.RawBody, webApproveReq.PollToken, waPickup.Token)
+
+	// Web UI deny -> request.resolved carries metadata.
+	cWebDeny, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(createBody))
+	var webDenyReq struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	_ = json.Unmarshal(readBody(t, cWebDeny), &webDenyReq)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	wdResp, _ := h.client.Post(h.server.URL+"/manage/api/agent/rooms/stable/requests/"+webDenyReq.RequestID+"/deny", "application/json", nil)
+	readBody(t, wdResp)
+	evtWebDenied := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	assertMetadata("request.resolved(denied)", evtWebDenied.Event.Request.Metadata, evtWebDenied.RawBody, webDenyReq.PollToken)
+
+	// Requester cancel -> request.resolved carries metadata.
+	cCancel, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(createBody))
+	var cancelReq struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	_ = json.Unmarshal(readBody(t, cCancel), &cancelReq)
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	delReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/rooms/stable/agent/requests/"+cancelReq.RequestID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+cancelReq.PollToken)
+	delResp, _ := h.client.Do(delReq)
+	readBody(t, delResp)
+	evtCancelled := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	assertMetadata("request.resolved(cancelled)", evtCancelled.Event.Request.Metadata, evtCancelled.RawBody, cancelReq.PollToken)
+
+	// Natural expiry -> request.resolved carries metadata.
+	h.manager.approvals.mu.Lock()
+	origTTL := h.manager.approvals.requestTTL
+	h.manager.approvals.requestTTL = 50 * time.Millisecond
+	h.manager.approvals.mu.Unlock()
+	cExpire, _ := h.client.Post(h.server.URL+"/rooms/stable/agent/requests", "application/json", strings.NewReader(createBody))
+	var expReq struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	_ = json.Unmarshal(readBody(t, cExpire), &expReq)
+	h.manager.approvals.mu.Lock()
+	h.manager.approvals.requestTTL = origTTL
+	h.manager.approvals.mu.Unlock()
+	hub.waitEvent(t, "request.created", 2*time.Second)
+	evtExpired := hub.waitEvent(t, "request.resolved", 2*time.Second)
+	assertMetadata("request.resolved(expired)", evtExpired.Event.Request.Metadata, evtExpired.RawBody, expReq.PollToken)
+}
