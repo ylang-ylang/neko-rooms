@@ -22,7 +22,7 @@ LEGACY = {"neko", "cdp-proxy"}
 def prepare_config(original, image, standby_image=None, rendered=None):
     config = copy.deepcopy(original if rendered is None else rendered)
     if rendered is not None:
-        known = LEGACY | {"neko-rooms", "gateway", "classifier", "turn", "room-image"}
+        known = LEGACY | {"neko-rooms", "gateway", "classifier", "turn", "room-image", "room-fingerprint-image"}
         if set(original["services"]) - known:
             raise RuntimeError("Additional existing App services require restart-scope review")
         if not standby_image:
@@ -35,7 +35,12 @@ def prepare_config(original, image, standby_image=None, rendered=None):
         if original.get("configs") and any(name in config["services"] for name in LEGACY):
             config.setdefault("configs", {}).update(copy.deepcopy(original["configs"]))
         config["services"]["room-image"]["image"] = standby_image
-        config["services"]["neko-rooms"]["environment"]["NEKO_ROOMS_NEKO_IMAGES"] = standby_image
+        allowed_images = [standby_image]
+        if "room-fingerprint-image" in config["services"]:
+            fp_image = config["services"]["room-fingerprint-image"].get("image")
+            if fp_image and fp_image not in allowed_images:
+                allowed_images.append(fp_image)
+        config["services"]["neko-rooms"]["environment"]["NEKO_ROOMS_NEKO_IMAGES"] = " ".join(allowed_images)
         for name, service in config["services"].items():
             if name not in LEGACY:
                 service["pull_policy"] = "never"  # All images are pre-pulled before the maintenance window.

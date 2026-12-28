@@ -29,11 +29,14 @@ DEFAULTS = {
     "PUBLIC_BIND_IP": "192.168.202.11",
     "ROOM_NETWORK_CIDR": "", "TURN_PRIVATE_IP": "auto", "TLS_CERT_FILE": "", "TLS_KEY_FILE": "",
     "MANAGER_IMAGE": "docker.io/ylangylang/neko-rooms:single-port",
-    "ROOM_IMAGE": "docker.io/ylangylang/neko-chromium-cdp:single-port", "RELEASE_PULL_POLICY": "always",
+    "ROOM_IMAGE": "docker.io/ylangylang/neko-chromium-cdp:single-port",
+    "FINGERPRINT_ROOM_IMAGE": "docker.io/ylangylang/neko-fingerprint-chromium:single-port-9ff61f499ce3",
+    "RELEASE_PULL_POLICY": "always",
     "HTTP_FALLBACK_URL": "",
 }
 COMPOSE_KEYS = ("NEKO_APP_DIR", "RELAY_STATE_DIR", "PUBLIC_PORT", "PUBLIC_BIND_IP", "PUBLIC_ORIGIN",
-                "TURN_PRIVATE_IP", "TLS_CERT_FILE", "TLS_KEY_FILE", "MANAGER_IMAGE", "ROOM_IMAGE", "RELEASE_PULL_POLICY")
+                "TURN_PRIVATE_IP", "TLS_CERT_FILE", "TLS_KEY_FILE", "MANAGER_IMAGE", "ROOM_IMAGE",
+                "FINGERPRINT_ROOM_IMAGE", "RELEASE_PULL_POLICY")
 
 
 def fail(message):
@@ -145,7 +148,7 @@ def topology(values, dev_ca, public):
         fail("TURN_PRIVATE_IP must be auto or a usable address in ROOM_NETWORK_CIDR")
     values["TURN_PRIVATE_IP"] = str(turn_ip) if turn_ip is not None else ""
     values["TURN_BIND_IP"] = str(turn_ip) if turn_ip is not None else "0.0.0.0"
-    for key in ("MANAGER_IMAGE", "ROOM_IMAGE"):
+    for key in ("MANAGER_IMAGE", "ROOM_IMAGE", "FINGERPRINT_ROOM_IMAGE"):
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./:@-]*", values[key]):
             fail(f"{key} must be an explicit image channel/tag/digest")
     if values["RELEASE_PULL_POLICY"] not in ("always", "missing", "never"):

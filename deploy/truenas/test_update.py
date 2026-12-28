@@ -90,6 +90,30 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(again["services"]["neko-rooms"]["image"], "manager-v2")
         self.assertEqual(again["services"]["room-image"]["image"], "browser-v2")
 
+    def test_migration_accepts_and_preserves_optional_fingerprint_room_image(self):
+        original = self.original()
+        rendered = {
+            "services": {
+                "neko-rooms": {"image": "channel", "environment": {"MODE": "relay"}},
+                "room-image": {"image": "channel"},
+                "room-fingerprint-image": {"image": "docker.io/ylangylang/neko-fingerprint-chromium:single-port-9ff61f499ce3"},
+                "gateway": {"image": "gateway@sha256:pinned"},
+            }
+        }
+        result = update.prepare_config(original, "manager-new", "browser-new", rendered)
+        self.assertEqual(result["services"]["room-image"]["image"], "browser-new")
+        self.assertEqual(
+            result["services"]["neko-rooms"]["environment"]["NEKO_ROOMS_NEKO_IMAGES"],
+            "browser-new docker.io/ylangylang/neko-fingerprint-chromium:single-port-9ff61f499ce3",
+        )
+        self.assertEqual(result["services"]["room-fingerprint-image"]["pull_policy"], "never")
+        # Subsequent migration when original already contains room-fingerprint-image also succeeds.
+        again = update.prepare_config(result, "manager-v2", "browser-v2", rendered)
+        self.assertEqual(
+            again["services"]["neko-rooms"]["environment"]["NEKO_ROOMS_NEKO_IMAGES"],
+            "browser-v2 docker.io/ylangylang/neko-fingerprint-chromium:single-port-9ff61f499ce3",
+        )
+
     def test_default_removal_preserves_external_rooms_and_rejects_leftover_default(self):
         before = self.rows() + [dict(self.rows()[0], name="/ix-neko-cdp-proxy-1")]
         only_external = [copy.deepcopy(before[1])]

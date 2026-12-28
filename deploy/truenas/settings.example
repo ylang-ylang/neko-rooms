@@ -24,6 +24,7 @@ TLS_KEY_FILE=
 # For rollback/version lock, replace BOTH with published immutable refs/digests.
 MANAGER_IMAGE=docker.io/ylangylang/neko-rooms:single-port
 ROOM_IMAGE=docker.io/ylangylang/neko-chromium-cdp:single-port
+FINGERPRINT_ROOM_IMAGE=docker.io/ylangylang/neko-fingerprint-chromium:single-port-9ff61f499ce3
 # Explicit offline archive load: set never ONLY after all referenced images exist.
 RELEASE_PULL_POLICY=always
 

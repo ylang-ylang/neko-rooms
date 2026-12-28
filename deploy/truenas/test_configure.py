@@ -153,17 +153,23 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(manager["image"], cfg.DEFAULTS["MANAGER_IMAGE"])
         self.assertEqual(manager["pull_policy"], "always")
         self.assertEqual(manager["environment"]["NEKO_ROOMS_NETWORK_MODE"], "relay")
-        self.assertEqual(manager["environment"]["NEKO_ROOMS_NEKO_IMAGES"], services["room-image"]["image"])
+        self.assertEqual(
+            manager["environment"]["NEKO_ROOMS_NEKO_IMAGES"],
+            f'{services["room-image"]["image"]} {services["room-fingerprint-image"]["image"]}',
+        )
+        self.assertEqual(services["room-fingerprint-image"]["image"], cfg.DEFAULTS["FINGERPRINT_ROOM_IMAGE"])
         self.assertEqual(manager["environment"]["NEKO_ROOMS_ADMIN_PASSWORD"], "keep-owner-$literal#quote")
         self.assertEqual(manager["environment"]["NEKO_ROOMS_STORAGE_EXTERNAL"], str(self.app / "rooms-data"))
         self.assertEqual(manager["environment"]["NEKO_ROOMS_INSTANCE_NAME"], "tn-neko-rooms")
         self.assertEqual(manager["depends_on"]["room-image"]["condition"], "service_completed_successfully")
-        self.assertEqual(services["room-image"]["network_mode"], "none")
-        self.assertEqual(services["room-image"]["entrypoint"], ["/bin/true"])
-        self.assertFalse(services["room-image"].get("volumes"))
+        self.assertEqual(manager["depends_on"]["room-fingerprint-image"]["condition"], "service_completed_successfully")
+        for prepull in ("room-image", "room-fingerprint-image"):
+            self.assertEqual(services[prepull]["network_mode"], "none")
+            self.assertEqual(services[prepull]["entrypoint"], ["/bin/true"])
+            self.assertFalse(services[prepull].get("volumes"))
         self.assertNotIn("neko", services)
         self.assertNotIn("cdp-proxy", services)
-        for name in ("neko-rooms", "turn", "classifier", "room-image"):
+        for name in ("neko-rooms", "turn", "classifier", "room-image", "room-fingerprint-image"):
             self.assertFalse(services[name].get("ports"), name)
         published = {(p["published"], p["protocol"]) for s in services.values() for p in s.get("ports", [])}
         self.assertEqual(published, {("22222", "tcp")})
@@ -270,14 +276,20 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_pin_and_offline_override_are_explicit_and_consistent(self):
         self.values.update(MANAGER_IMAGE="docker.io/ylangylang/neko-rooms:single-port-97ffae9",
-                           ROOM_IMAGE="docker.io/ylangylang/neko-chromium-cdp:3.2.0-1", RELEASE_PULL_POLICY="never")
+                           ROOM_IMAGE="docker.io/ylangylang/neko-chromium-cdp:3.2.0-1",
+                           FINGERPRINT_ROOM_IMAGE="docker.io/ylangylang/neko-fingerprint-chromium:single-port-deadbeef",
+                           RELEASE_PULL_POLICY="never")
         self.write_settings()
         state = self.configure()
         services = self.model(state / "neko.compose.yaml")["services"]
         self.assertEqual(services["neko-rooms"]["image"], self.values["MANAGER_IMAGE"])
         self.assertEqual(services["room-image"]["image"], self.values["ROOM_IMAGE"])
-        self.assertEqual(services["neko-rooms"]["environment"]["NEKO_ROOMS_NEKO_IMAGES"], self.values["ROOM_IMAGE"])
-        for name in ("neko-rooms", "room-image"):
+        self.assertEqual(services["room-fingerprint-image"]["image"], self.values["FINGERPRINT_ROOM_IMAGE"])
+        self.assertEqual(
+            services["neko-rooms"]["environment"]["NEKO_ROOMS_NEKO_IMAGES"],
+            f'{self.values["ROOM_IMAGE"]} {self.values["FINGERPRINT_ROOM_IMAGE"]}',
+        )
+        for name in ("neko-rooms", "room-image", "room-fingerprint-image"):
             self.assertEqual(services[name]["pull_policy"], "never")
 
     def test_supplied_environment_cannot_override_rendered_choices(self):
