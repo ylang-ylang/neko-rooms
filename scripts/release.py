@@ -16,6 +16,7 @@ import tempfile
 
 PLATFORM = "linux/amd64"
 BROWSER_CONTEXT = "examples/single-port-relay/room-cdp"
+FINGERPRINT_BROWSER_CONTEXT = "examples/single-port-relay/room-fingerprint-chromium"
 CHANNEL = "single-port"
 
 
@@ -23,17 +24,17 @@ def git(root, *args):
     return subprocess.check_output(["git", "-C", str(root), *args])
 
 
-def browser_inputs(root, commit):
+def browser_inputs(root, commit, context=BROWSER_CONTEXT):
     """Resolve literal local COPY sources; fail rather than miss a new build input."""
     tree = {}
-    for entry in git(root, "ls-tree", "-rz", commit, "--", BROWSER_CONTEXT).split(b"\0"):
+    for entry in git(root, "ls-tree", "-rz", commit, "--", context).split(b"\0"):
         if entry:
             meta, name = entry.split(b"\t", 1)
             mode, kind, _ = meta.decode().split()
             if kind != "blob" or mode not in ("100644", "100755"):
                 raise ValueError("Browser context must contain regular tracked files")
-            tree[name.decode().removeprefix(BROWSER_CONTEXT + "/")] = mode
-    dockerfile = git(root, "show", f"{commit}:{BROWSER_CONTEXT}/Dockerfile")
+            tree[name.decode().removeprefix(context + "/")] = mode
+    dockerfile = git(root, "show", f"{commit}:{context}/Dockerfile")
     selected = {"Dockerfile"}
     if ".dockerignore" in tree:
         selected.add(".dockerignore")
@@ -54,12 +55,12 @@ def browser_inputs(root, commit):
             if not matches:
                 raise ValueError(f"Untracked/missing browser COPY input: {source}")
             selected.update(matches)
-    return [(name, tree[name], git(root, "show", f"{commit}:{BROWSER_CONTEXT}/{name}"))
+    return [(name, tree[name], git(root, "show", f"{commit}:{context}/{name}"))
             for name in sorted(selected)]
 
 
-def browser_key(inputs, platform=PLATFORM):
-    digest = hashlib.sha256(b"neko-room-cdp-v1\0" + platform.encode() + b"\0")
+def browser_key(inputs, platform=PLATFORM, namespace=b"neko-room-cdp-v1"):
+    digest = hashlib.sha256(namespace + b"\0" + platform.encode() + b"\0")
     for name, mode, content in inputs:
         digest.update(name.encode() + b"\0" + mode.encode() + b"\0")
         digest.update(str(len(content)).encode() + b"\0" + content + b"\0")
@@ -79,7 +80,7 @@ def repository_name(root, explicit=None):
     return value.lower()
 
 
-def make_plan(root, repository=None, namespace=None, source="HEAD"):
+def make_plan(root, repository=None, namespace=None, source="HEAD", image=None):
     repository = repository_name(root, repository)
     namespace = namespace or os.environ.get("DOCKERHUB_NAMESPACE")
     if not namespace and repository == "ylang-ylang/neko-rooms":
@@ -87,22 +88,34 @@ def make_plan(root, repository=None, namespace=None, source="HEAD"):
     if not namespace or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", namespace):
         raise ValueError("Set --namespace (or DOCKERHUB_NAMESPACE) to your Docker Hub namespace")
     commit = git(root, "rev-parse", "--verify", f"{source}^{{commit}}").decode().strip()
-    inputs = browser_inputs(root, commit)
-    key = browser_key(inputs)
     source_url = f"https://github.com/{repository}"
     cache_platform = PLATFORM.replace("/", "-")
+
+    if image == "fingerprint-chromium":
+        inputs = browser_inputs(root, commit, context=FINGERPRINT_BROWSER_CONTEXT)
+        key = browser_key(inputs, namespace=b"neko-room-fingerprint-chromium-v1")
+        specs = (("fingerprint-chromium", "neko-fingerprint-chromium", key[:12], FINGERPRINT_BROWSER_CONTEXT, key),)
+    else:
+        inputs = browser_inputs(root, commit, context=BROWSER_CONTEXT)
+        key = browser_key(inputs)
+        specs = (
+            ("manager", "neko-rooms", commit[:7], ".", commit),
+            ("browser", "neko-chromium-cdp", key[:12], BROWSER_CONTEXT, key),
+        )
+        if image is not None:
+            specs = tuple(spec for spec in specs if spec[0] == image)
+            if not specs:
+                raise ValueError(f"Unknown release image: {image}")
+
     images = []
-    for name, image, suffix, context, input_key in (
-        ("manager", "neko-rooms", commit[:7], ".", commit),
-        ("browser", "neko-chromium-cdp", key[:12], BROWSER_CONTEXT, key),
-    ):
-        image = f"docker.io/{namespace}/{image}"
+    for name, repo_image, suffix, context, input_key in specs:
+        full_image = f"docker.io/{namespace}/{repo_image}"
         labels = {"org.opencontainers.image.source": source_url,
                   "org.opencontainers.image.revision": commit,
                   "io.neko-rooms.release.input": input_key}
-        images.append({"name": name, "image": image, "tag": f"{image}:{CHANNEL}-{suffix}",
-                       "channel": f"{image}:{CHANNEL}", "context": context,
-                       "cache_ref": f"{image}:buildcache-{CHANNEL}-{cache_platform}",
+        images.append({"name": name, "image": full_image, "tag": f"{full_image}:{CHANNEL}-{suffix}",
+                       "channel": f"{full_image}:{CHANNEL}", "context": context,
+                       "cache_ref": f"{full_image}:buildcache-{CHANNEL}-{cache_platform}",
                        "cache_scope": f"{CHANNEL}-{name}-{cache_platform}",
                        "labels": "\n".join(f"{k}={v}" for k, v in labels.items())})
     return {"schema": 1, "repository": repository, "source": source_url, "commit": commit,
@@ -145,7 +158,7 @@ def emit_plan(plan, output=None, github_output=None):
         print(json.dumps(plan, indent=2))
     if github_output:
         if len(plan["images"]) != 1:
-            raise ValueError("--github-output requires --image manager|browser")
+            raise ValueError("--github-output requires --image manager|browser|fingerprint-chromium")
         # These are STEP outputs, never job outputs: a secret Docker Hub username
         # in an image ref would cause Actions to suppress a cross-job output.
         values = dict(plan["images"][0], platform=plan["platform"])
@@ -162,7 +175,7 @@ def check_commands(root, component):
         return [(root, ["go", "test", "./..."])]
     if component == "adapter":
         return [(root, [sys.executable, "-B", "-m", "unittest", "discover", "-s",
-                        "examples/single-port-relay", "-p", "test_room_cdp.py", "-v"])]
+                        "examples/single-port-relay", "-p", "test_room_*.py", "-v"])]
     tests = sorted(str(p.relative_to(root / "client")) for p in (root / "client/tests").glob("*.test.cjs"))
     if not tests:
         raise ValueError("No frontend tests found")
@@ -298,7 +311,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Publish: print an offline plan without side effects")
     parser.add_argument("--output", help="JSON file (publish/promote/manifest default: release.json)")
     parser.add_argument("--github-output", help="Plan: append selected image STEP outputs to this Actions file")
-    parser.add_argument("--image", choices=("manager", "browser"), help="Plan: select one image")
+    parser.add_argument("--image", choices=("manager", "browser", "fingerprint-chromium"),
+                        help="Select one image (including optional fingerprint-chromium)")
     parser.add_argument("--summary", help="Append a human-readable release table to this file")
     parser.add_argument("--component", choices=("go", "client", "adapter"), help="Check: required component")
     parser.add_argument("--builder", default="neko-release", help="Manual publisher's persistent buildx builder")
@@ -306,18 +320,18 @@ def main():
     args = parser.parse_args()
     if args.dry_run and args.command != "publish":
         parser.error("--dry-run is only valid with publish; plan is already offline")
-    if (args.probe or args.image or args.github_output) and args.command != "plan":
-        parser.error("--probe, --image and --github-output are only valid with plan")
+    if (args.probe or args.github_output) and args.command != "plan":
+        parser.error("--probe and --github-output are only valid with plan")
+    if args.image and args.command == "check":
+        parser.error("--image is not valid with check")
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
     if args.command == "check":
         if not args.component:
             parser.error("check requires --component go|client|adapter")
         check(root, args.component)
         return
-    plan = make_plan(root, args.repository, args.namespace, args.source)
+    plan = make_plan(root, args.repository, args.namespace, args.source, image=args.image)
     if args.command == "plan":
-        if args.image:
-            plan["images"] = [image for image in plan["images"] if image["name"] == args.image]
         emit_plan(probe_plan(plan) if args.probe else plan, args.output, args.github_output)
     elif args.command == "manifest":
         manifest = release_manifest(plan)

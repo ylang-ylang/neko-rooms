@@ -320,6 +320,42 @@ else:
         self.assertEqual(len(operations), 2)
         self.assertTrue(all(op[:3] == ["buildx", "imagetools", "inspect"] for op in operations))
 
+    def test_optional_fingerprint_chromium_plan_is_isolated_and_deterministic(self):
+        self.put(
+            f"{release.FINGERPRINT_BROWSER_CONTEXT}/Dockerfile",
+            "FROM example/chromium@sha256:" + "1" * 64 + "\n"
+            "COPY launch.py /usr/local/bin/neko-fingerprint-chromium-launch\n"
+            "COPY enable.py /tmp/enable.py\n"
+            "COPY relay.conf /etc/relay.conf\n",
+        )
+        self.put(f"{release.FINGERPRINT_BROWSER_CONTEXT}/launch.py", "print('launch')\n")
+        self.put(f"{release.FINGERPRINT_BROWSER_CONTEXT}/enable.py", "print('enable')\n")
+        self.put(f"{release.FINGERPRINT_BROWSER_CONTEXT}/relay.conf", "relay=true\n")
+        self.commit()
+
+        default_plan = self.plan()
+        self.assertEqual([i["name"] for i in default_plan["images"]], ["manager", "browser"])
+
+        fp_plan = release.make_plan(self.root, image="fingerprint-chromium")
+        self.assertEqual(len(fp_plan["images"]), 1)
+        fp = fp_plan["images"][0]
+        self.assertEqual(fp["name"], "fingerprint-chromium")
+        self.assertEqual(fp["image"], "docker.io/ylangylang/neko-fingerprint-chromium")
+        self.assertEqual(fp["channel"], "docker.io/ylangylang/neko-fingerprint-chromium:single-port")
+        self.assertEqual(fp["tag"], f"docker.io/ylangylang/neko-fingerprint-chromium:single-port-{fp_plan['browser_key'][:12]}")
+        self.assertEqual(fp["context"], release.FINGERPRINT_BROWSER_CONTEXT)
+        self.assertEqual(fp_plan["browser_inputs"], ["Dockerfile", "enable.py", "launch.py", "relay.conf"])
+        self.assertNotEqual(fp_plan["browser_key"], default_plan["browser_key"])
+
+        # Editing room-cdp does not change fingerprint-chromium hash, and vice versa.
+        self.put(f"{release.BROWSER_CONTEXT}/enable.py", "print('changed cdp')\n")
+        self.commit()
+        self.assertEqual(release.make_plan(self.root, image="fingerprint-chromium")["browser_key"], fp_plan["browser_key"])
+
+        self.put(f"{release.FINGERPRINT_BROWSER_CONTEXT}/launch.py", "print('changed fp')\n")
+        self.commit()
+        self.assertNotEqual(release.make_plan(self.root, image="fingerprint-chromium")["browser_key"], fp_plan["browser_key"])
+
 
 class RegistryTests(unittest.TestCase):
     def test_manifest_probe_returns_digest_without_layer_pull(self):
