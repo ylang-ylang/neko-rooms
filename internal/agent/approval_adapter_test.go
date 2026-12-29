@@ -1778,3 +1778,209 @@ func TestApprovalAdapterMetadataPassthroughAndLongPollWakeup(t *testing.T) {
 	evtExpired := hub.waitEvent(t, "request.resolved", 2*time.Second)
 	assertMetadata("request.resolved(expired)", evtExpired.Event.Request.Metadata, evtExpired.RawBody, expReq.PollToken)
 }
+
+func TestNonExistentRoomSuppressesHubCardButPreservesAntiEnumeration(t *testing.T) {
+	secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("nonexistent-room-suppress-hub-key"))
+	hub := newFakeApprovalHub(t, secret, "neko")
+	h := newAdapterHarness(t, "https://neko.example.test/rooms/", hub.server.URL, "neko", secret)
+
+	// 1. POST to a non-existent room ("ylang") still returns 201 Created (anti-enumeration intact).
+	ghostResp, err := h.client.Post(
+		h.server.URL+"/rooms/ylang/agent/requests",
+		"application/json",
+		strings.NewReader(`{"label":"bot: typo room"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ghostRaw := readBody(t, ghostResp)
+	if ghostResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for non-existent room, got %d: %s", ghostResp.StatusCode, ghostRaw)
+	}
+	var ghost struct {
+		RequestID string `json:"request_id"`
+		UserCode  string `json:"user_code"`
+		PollToken string `json:"poll_token"`
+		PollURL   string `json:"poll_url"`
+	}
+	if err := json.Unmarshal(ghostRaw, &ghost); err != nil {
+		t.Fatal(err)
+	}
+	if ghost.RequestID == "" || ghost.UserCode == "" || ghost.PollToken == "" {
+		t.Fatalf("expected normal anti-enumeration payload, got: %s", ghostRaw)
+	}
+
+	// 2. Zero request.created events pushed to SealAuth hub.
+	hub.assertNoEvent(t, 150*time.Millisecond)
+
+	// 3. Excluded from reconciliation GET /approval-adapter/v1/requests.
+	listResp := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "")
+	listRaw := readBody(t, listResp)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /requests failed: %d %s", listResp.StatusCode, listRaw)
+	}
+	var listed struct {
+		OK       bool                         `json:"ok"`
+		Requests []adapterRequestEventPayload `json:"requests"`
+	}
+	if err := json.Unmarshal(listRaw, &listed); err != nil {
+		t.Fatal(err)
+	}
+	if !listed.OK || len(listed.Requests) != 0 {
+		t.Fatalf("expected 0 hub-visible pending requests for non-existent room, got %d: %s", len(listed.Requests), listRaw)
+	}
+
+	// 4. PATCH & DELETE on phantom request work externally but emit 0 hub webhooks.
+	patchReq, _ := http.NewRequest(
+		http.MethodPatch,
+		h.server.URL+"/rooms/ylang/agent/requests/"+ghost.RequestID,
+		strings.NewReader(`{"label":"bot: edited typo"}`),
+	)
+	patchReq.Header.Set("Authorization", "Bearer "+ghost.PollToken)
+	patchResp, err := h.client.Do(patchReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, patchResp)
+	if patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH phantom request expected 200, got %d", patchResp.StatusCode)
+	}
+	hub.assertNoEvent(t, 120*time.Millisecond)
+
+	delReq, _ := http.NewRequest(http.MethodDelete, h.server.URL+"/rooms/ylang/agent/requests/"+ghost.RequestID, nil)
+	delReq.Header.Set("Authorization", "Bearer "+ghost.PollToken)
+	delResp, err := h.client.Do(delReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readBody(t, delResp)
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE phantom request expected 200, got %d", delResp.StatusCode)
+	}
+	hub.assertNoEvent(t, 120*time.Millisecond)
+
+	// 5. Expiry of a phantom request emits 0 request.resolved webhooks and polls 410 Gone.
+	h.manager.approvals.mu.Lock()
+	origTTL := h.manager.approvals.requestTTL
+	h.manager.approvals.requestTTL = 60 * time.Millisecond
+	h.manager.approvals.mu.Unlock()
+	ghost2Resp, err := h.client.Post(
+		h.server.URL+"/rooms/ylang/agent/requests",
+		"application/json",
+		strings.NewReader(`{"label":"bot: expiring typo"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ghost2 struct {
+		RequestID string `json:"request_id"`
+		PollToken string `json:"poll_token"`
+	}
+	if err := json.Unmarshal(readBody(t, ghost2Resp), &ghost2); err != nil {
+		t.Fatal(err)
+	}
+	h.manager.approvals.mu.Lock()
+	h.manager.approvals.requestTTL = origTTL
+	h.manager.approvals.mu.Unlock()
+	hub.assertNoEvent(t, 180*time.Millisecond)
+
+	pollReq, _ := http.NewRequest(http.MethodGet, h.server.URL+"/rooms/ylang/agent/requests/"+ghost2.RequestID, nil)
+	pollReq.Header.Set("Authorization", "Bearer "+ghost2.PollToken)
+	pollResp, err := h.client.Do(pollReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollRaw := readBody(t, pollResp)
+	if pollResp.StatusCode != http.StatusGone || !strings.Contains(string(pollRaw), `"expired"`) {
+		t.Fatalf("expected 410 expired for expired phantom request, got %d: %s", pollResp.StatusCode, pollRaw)
+	}
+
+	// 6. Valid existing room ("stable") still pushes request.created, shows in GET /requests, and approves normally.
+	validResp, err := h.client.Post(
+		h.server.URL+"/rooms/stable/agent/requests",
+		"application/json",
+		strings.NewReader(`{"label":"bot: real room"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var valid struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(readBody(t, validResp), &valid); err != nil {
+		t.Fatal(err)
+	}
+	if validResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for existing room, got %d", validResp.StatusCode)
+	}
+	evt := hub.waitEvent(t, "request.created", 2*time.Second)
+	if evt.Event.Request == nil || evt.Event.Request.RequestID != valid.RequestID {
+		t.Fatalf("unexpected request.created event: %s", evt.RawBody)
+	}
+	listResp2 := h.signedRequest(t, http.MethodGet, "/approval-adapter/v1/requests?status=pending", "", time.Now().UTC(), "")
+	listRaw2 := readBody(t, listResp2)
+	var listed2 struct {
+		OK       bool                         `json:"ok"`
+		Requests []adapterRequestEventPayload `json:"requests"`
+	}
+	if err := json.Unmarshal(listRaw2, &listed2); err != nil {
+		t.Fatal(err)
+	}
+	if !listed2.OK || len(listed2.Requests) != 1 || listed2.Requests[0].RequestID != valid.RequestID {
+		t.Fatalf("expected only valid room request in reconciliation list, got: %s", listRaw2)
+	}
+	approveResp := h.signedRequest(t, http.MethodPost, "/approval-adapter/v1/requests/"+valid.RequestID+"/approve", `{"idempotency_key":"op:valid-ok"}`, time.Now().UTC(), "")
+	approveRaw := readBody(t, approveResp)
+	if approveResp.StatusCode != http.StatusOK || !strings.Contains(string(approveRaw), `"status":"approved"`) {
+		t.Fatalf("expected valid room approval to succeed, got %d: %s", approveResp.StatusCode, approveRaw)
+	}
+}
+
+func TestAdapterApproveDeletedRoomReturnsRoomNameIn404(t *testing.T) {
+	secret := "whsec_" + base64.StdEncoding.EncodeToString([]byte("deleted-room-approve-404-key"))
+	hub := newFakeApprovalHub(t, secret, "neko")
+	h := newAdapterHarness(t, "https://neko.example.test/rooms/", hub.server.URL, "neko", secret)
+
+	// Create a request while room "other" exists.
+	createResp, err := h.client.Post(
+		h.server.URL+"/rooms/other/agent/requests",
+		"application/json",
+		strings.NewReader(`{"label":"bot: room will disappear"}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created struct {
+		RequestID string `json:"request_id"`
+	}
+	if err := json.Unmarshal(readBody(t, createResp), &created); err != nil {
+		t.Fatal(err)
+	}
+	hub.waitEvent(t, "request.created", 2*time.Second)
+
+	// Delete room "other" before SealAuth attempts approval.
+	h.rooms.mu.Lock()
+	delete(h.rooms.entries, "other")
+	h.rooms.mu.Unlock()
+
+	approveResp := h.signedRequest(
+		t,
+		http.MethodPost,
+		"/approval-adapter/v1/requests/"+created.RequestID+"/approve",
+		`{"idempotency_key":"op:deleted-room"}`,
+		time.Now().UTC(),
+		"",
+	)
+	approveRaw := readBody(t, approveResp)
+	if approveResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when room disappeared, got %d: %s", approveResp.StatusCode, approveRaw)
+	}
+	var errResp adapterErrorResponse
+	if err := json.Unmarshal(approveRaw, &errResp); err != nil {
+		t.Fatalf("failed to decode 404 response %s: %v", approveRaw, err)
+	}
+	wantMsg := `Managed room "other" not found`
+	if errResp.OK || errResp.Error != "NOT_FOUND" || errResp.Message != wantMsg {
+		t.Fatalf("unexpected 404 error payload: got %+v, want error=NOT_FOUND message=%q", errResp, wantMsg)
+	}
+}

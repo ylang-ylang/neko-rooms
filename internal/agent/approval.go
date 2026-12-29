@@ -95,6 +95,7 @@ type approvalRecord struct {
 	customMetadata      map[string]any
 	roomBaseURL         string
 	approvalURL         string
+	publishToHub        bool
 	pollTokenHash       [sha256.Size]byte
 	status              requestStatus
 	createdAt           time.Time
@@ -280,7 +281,8 @@ func (rec *approvalRecord) stopExpiryTimerLocked() {
 
 type pendingRequestSnapshot struct {
 	PendingRequestMetadata
-	approvalURL string
+	approvalURL  string
+	publishToHub bool
 }
 
 type approvalStore struct {
@@ -338,9 +340,11 @@ func (s *approvalStore) schedulePendingExpiryTimerLocked(rec *approvalRecord, no
 				current.status = requestStatusExpired
 				current.retentionUntil = s.now().Add(terminalRetention)
 				current.notifyWaitersLocked()
-				meta := current.metadata()
-				expiredMeta = &meta
-				cb = s.onExpire
+				if current.publishToHub {
+					meta := current.metadata()
+					expiredMeta = &meta
+					cb = s.onExpire
+				}
 			}
 		}
 		s.mu.Unlock()
@@ -391,7 +395,7 @@ func generateUserCode() (string, error) {
 }
 
 func (s *approvalStore) create(roomName, rawLabel string, requestedTTL int, requestedSliding bool) (PendingRequestMetadata, string, int, error) {
-	return s.createWithURLs(roomName, rawLabel, requestedTTL, requestedSliding, nil, "", "")
+	return s.createWithURLs(roomName, rawLabel, requestedTTL, requestedSliding, nil, "", "", false)
 }
 
 func (s *approvalStore) createWithURLs(
@@ -400,6 +404,7 @@ func (s *approvalStore) createWithURLs(
 	requestedSliding bool,
 	customMetadata map[string]any,
 	roomBaseURL, approvalURL string,
+	publishToHub bool,
 ) (PendingRequestMetadata, string, int, error) {
 	var random [48]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -473,6 +478,7 @@ func (s *approvalStore) createWithURLs(
 		customMetadata:      cloneMetadataMap(customMetadata),
 		roomBaseURL:         roomBaseURL,
 		approvalURL:         approvalURL,
+		publishToHub:        publishToHub,
 		pollTokenHash:       pollHash,
 		status:              requestStatusPending,
 		createdAt:           now,
@@ -533,6 +539,7 @@ func (s *approvalStore) listAllPendingSnapshots() []pendingRequestSnapshot {
 		pending = append(pending, pendingRequestSnapshot{
 			PendingRequestMetadata: rec.metadata(),
 			approvalURL:            rec.approvalURL,
+			publishToHub:           rec.publishToHub,
 		})
 	}
 	s.mu.Unlock()
@@ -593,7 +600,7 @@ func (s *approvalStore) approve(
 	slidingOverride *bool,
 	cdpURL, roomURL string,
 	reg *registry,
-) (KeyMetadata, map[string]any, error) {
+) (KeyMetadata, map[string]any, bool, error) {
 	return s.approveInternal(roomName, true, requestID, labelOverride, ttlOverride, slidingOverride, func(string, string) (string, string, error) {
 		return cdpURL, roomURL, nil
 	}, reg)
@@ -607,7 +614,7 @@ func (s *approvalStore) approveByID(
 	slidingOverride *bool,
 	resolveURLs func(roomName, storedRoomBaseURL string) (cdpURL, roomURL string, err error),
 ) (KeyMetadata, error) {
-	meta, _, err := s.approveInternal("", false, requestID, labelOverride, ttlOverride, slidingOverride, resolveURLs, reg)
+	meta, _, _, err := s.approveInternal("", false, requestID, labelOverride, ttlOverride, slidingOverride, resolveURLs, reg)
 	return meta, err
 }
 
@@ -619,11 +626,11 @@ func (s *approvalStore) approveInternal(
 	slidingOverride *bool,
 	resolveURLs func(roomName, storedRoomBaseURL string) (cdpURL, roomURL string, err error),
 	reg *registry,
-) (KeyMetadata, map[string]any, error) {
+) (KeyMetadata, map[string]any, bool, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return KeyMetadata{}, nil, errShutdown
+		return KeyMetadata{}, nil, false, errShutdown
 	}
 	now := s.now()
 	expired := s.pruneLocked(now)
@@ -632,25 +639,25 @@ func (s *approvalStore) approveInternal(
 	if rec == nil || (requireRoom && rec.roomName != roomName) {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, nil, errRequestNotFound
+		return KeyMetadata{}, nil, false, errRequestNotFound
 	}
 	switch rec.status {
 	case requestStatusExpired:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, nil, errRequestExpired
+		return KeyMetadata{}, nil, false, errRequestExpired
 	case requestStatusPending:
 	default:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, nil, errRequestNotActive
+		return KeyMetadata{}, nil, false, errRequestNotActive
 	}
 
 	cdpURL, roomURL, err := resolveURLs(rec.roomName, rec.roomBaseURL)
 	if err != nil {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, nil, err
+		return KeyMetadata{}, nil, false, err
 	}
 
 	effectiveLabel := rec.label
@@ -673,7 +680,7 @@ func (s *approvalStore) approveInternal(
 	if err != nil {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return KeyMetadata{}, nil, err
+		return KeyMetadata{}, nil, false, err
 	}
 
 	rec.stopExpiryTimerLocked()
@@ -698,28 +705,29 @@ func (s *approvalStore) approveInternal(
 	rec.status = requestStatusApproved
 	rec.pickup = pickup
 	customMeta := cloneMetadataMap(rec.customMetadata)
+	publishToHub := rec.publishToHub
 	s.schedulePickupTimerLocked(rec, pickup, now)
 	rec.notifyWaitersLocked()
 	s.mu.Unlock()
 
 	s.notifyExpired(expired)
-	return metadata, customMeta, nil
+	return metadata, customMeta, publishToHub, nil
 }
 
-func (s *approvalStore) deny(roomName, requestID string) (map[string]any, error) {
+func (s *approvalStore) deny(roomName, requestID string) (map[string]any, bool, error) {
 	return s.denyInternal(roomName, true, requestID)
 }
 
 func (s *approvalStore) denyByID(requestID string) error {
-	_, err := s.denyInternal("", false, requestID)
+	_, _, err := s.denyInternal("", false, requestID)
 	return err
 }
 
-func (s *approvalStore) denyInternal(roomName string, requireRoom bool, requestID string) (map[string]any, error) {
+func (s *approvalStore) denyInternal(roomName string, requireRoom bool, requestID string) (map[string]any, bool, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, errShutdown
+		return nil, false, errShutdown
 	}
 	now := s.now()
 	expired := s.pruneLocked(now)
@@ -728,32 +736,34 @@ func (s *approvalStore) denyInternal(roomName string, requireRoom bool, requestI
 	if rec == nil || (requireRoom && rec.roomName != roomName) {
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return nil, errRequestNotFound
+		return nil, false, errRequestNotFound
 	}
 	switch rec.status {
 	case requestStatusExpired:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return nil, errRequestExpired
+		return nil, false, errRequestExpired
 	case requestStatusPending:
 	default:
 		s.mu.Unlock()
 		s.notifyExpired(expired)
-		return nil, errRequestNotActive
+		return nil, false, errRequestNotActive
 	}
 	rec.stopExpiryTimerLocked()
 	rec.status = requestStatusDenied
 	rec.retentionUntil = now.Add(terminalRetention)
 	customMeta := cloneMetadataMap(rec.customMetadata)
+	publishToHub := rec.publishToHub
 	rec.notifyWaitersLocked()
 	s.mu.Unlock()
 
 	s.notifyExpired(expired)
-	return customMeta, nil
+	return customMeta, publishToHub, nil
 }
 
 type pollResult struct {
 	status              requestStatus
+	publishToHub        bool
 	requestID           string
 	userCode            string
 	roomName            string
@@ -1018,11 +1028,12 @@ func (s *approvalStore) cancel(roomName, requestID, pollToken string, reg *regis
 		rec.notifyWaitersLocked()
 		transitioned = true
 		res = pollResult{
-			status:    requestStatusCancelled,
-			requestID: rec.id,
-			roomName:  rec.roomName,
-			label:     rec.label,
-			metadata:  cloneMetadataMap(rec.customMetadata),
+			status:       requestStatusCancelled,
+			publishToHub: rec.publishToHub,
+			requestID:    rec.id,
+			roomName:     rec.roomName,
+			label:        rec.label,
+			metadata:     cloneMetadataMap(rec.customMetadata),
 		}
 	case requestStatusApproved:
 		pickup := rec.pickup
@@ -1100,6 +1111,7 @@ func (s *approvalStore) updatePending(
 		}
 		res = pollResult{
 			status:              requestStatusPending,
+			publishToHub:        rec.publishToHub,
 			requestID:           rec.id,
 			userCode:            rec.userCode,
 			roomName:            rec.roomName,
@@ -1223,7 +1235,9 @@ func (s *approvalStore) pruneLocked(now time.Time) []PendingRequestMetadata {
 				rec.status = requestStatusExpired
 				rec.retentionUntil = now.Add(terminalRetention)
 				rec.notifyWaitersLocked()
-				expiredPending = append(expiredPending, rec.metadata())
+				if rec.publishToHub {
+					expiredPending = append(expiredPending, rec.metadata())
+				}
 				terminal = append(terminal, rec)
 			}
 		case requestStatusApproved:

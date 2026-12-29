@@ -41,7 +41,7 @@ func roomWait(w http.ResponseWriter, r *http.Request) {
 }
 
 func RoomNotFound(w http.ResponseWriter, r *http.Request, waitEnabled bool) {
-	utils.Swal2Response(w, `
+	utils.Swal2ResponseWithStatus(w, http.StatusNotFound, `
 		<div class="swal2-header">
 			<div class="swal2-icon swal2-error">
 				<div class="swal2-icon-content">X</div>

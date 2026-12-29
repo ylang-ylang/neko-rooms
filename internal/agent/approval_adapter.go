@@ -998,6 +998,9 @@ func (m *Manager) handleAdapterListRequests(w http.ResponseWriter, r *http.Reque
 		snapshots := m.approvals.listAllPendingSnapshots()
 		items = make([]adapterRequestEventPayload, 0, len(snapshots))
 		for _, snap := range snapshots {
+			if !snap.publishToHub {
+				continue
+			}
 			webURL := m.serviceWebURL(nil, snap.RoomName, snap.approvalURL)
 			items = append(items, buildPendingRequestPayload(snap.PendingRequestMetadata, webURL, true))
 		}
@@ -1066,12 +1069,20 @@ func (m *Manager) handleAdapterApproveRequest(w http.ResponseWriter, r *http.Req
 
 	requestID := chi.URLParam(r, "requestID")
 	if roomName, _, ok := m.approvals.peekPending(requestID); ok {
+		if m.rooms == nil {
+			m.finishIdempotent(w, ik, http.StatusNotFound, adapterErrorResponse{
+				OK:      false,
+				Error:   "NOT_FOUND",
+				Message: fmt.Sprintf("Managed room %q not found", roomName),
+			})
+			return
+		}
 		entry, err := m.rooms.GetEntryByName(r.Context(), roomName)
 		if errors.Is(err, types.ErrRoomNotFound) || (entry == nil && err == nil) {
 			m.finishIdempotent(w, ik, http.StatusNotFound, adapterErrorResponse{
 				OK:      false,
 				Error:   "NOT_FOUND",
-				Message: "Managed room not found",
+				Message: fmt.Sprintf("Managed room %q not found", roomName),
 			})
 			return
 		}

@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
+	"github.com/rs/zerolog/log"
 
 	"github.com/m1k1o/neko-rooms/internal/types"
 )
@@ -306,7 +307,7 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	requestID := chi.URLParam(r, "requestID")
 	roomViewerURL := m.viewerURLFromRoomBase(base, room)
-	metadata, reqMetadata, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), roomViewerURL, m.registry)
+	metadata, reqMetadata, publishToHub, err := m.approvals.approve(room, requestID, label, ttlOverride, slidingOverride, base.String(), roomViewerURL, m.registry)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -320,7 +321,9 @@ func (m *Manager) approveRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	m.emitRequestResolved(requestID, "approved", "web-admin", "Approved on service UI", &metadata, reqMetadata)
+	if publishToHub {
+		m.emitRequestResolved(requestID, "approved", "web-admin", "Approved on service UI", &metadata, reqMetadata)
+	}
 	writeJSON(w, http.StatusOK, metadata)
 }
 
@@ -330,7 +333,7 @@ func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	requestID := chi.URLParam(r, "requestID")
-	reqMetadata, err := m.approvals.deny(room, requestID)
+	reqMetadata, publishToHub, err := m.approvals.deny(room, requestID)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotFound):
@@ -344,7 +347,9 @@ func (m *Manager) denyRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	m.emitRequestResolved(requestID, "denied", "web-admin", "Denied on service UI", nil, reqMetadata)
+	if publishToHub {
+		m.emitRequestResolved(requestID, "denied", "web-admin", "Denied on service UI", nil, reqMetadata)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -424,7 +429,27 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	approvalLink := m.approvalURLFromRoomBase(base, room)
 	roomViewerURL := m.viewerURLFromRoomBase(base, room)
-	meta, pollToken, retryAfter, err := m.approvals.createWithURLs(room, label, requestedTTL, requestedSliding, customMetadata, base.String(), approvalLink)
+	publishToHub := false
+	roomMissingForHub := false
+	if m.ApprovalAdapterEnabled() && m.rooms != nil {
+		entry, lookupErr := m.rooms.GetEntryByName(r.Context(), room)
+		switch {
+		case errors.Is(lookupErr, types.ErrRoomNotFound) || (entry == nil && lookupErr == nil):
+			// Preserve external 201 anti-enumeration response, but suppress unapprovable hub card.
+			publishToHub = false
+			roomMissingForHub = true
+		case lookupErr != nil:
+			log.Warn().
+				Str("module", "approval_adapter").
+				Str("room", room).
+				Err(lookupErr).
+				Msg("unable to verify room existence before hub push; proceeding")
+			publishToHub = true
+		default:
+			publishToHub = true
+		}
+	}
+	meta, pollToken, retryAfter, err := m.approvals.createWithURLs(room, label, requestedTTL, requestedSliding, customMetadata, base.String(), approvalLink, publishToHub)
 	if err != nil {
 		if errors.Is(err, errTooManyRequests) {
 			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
@@ -434,7 +459,15 @@ func (m *Manager) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unable to create approval request", http.StatusServiceUnavailable)
 		return
 	}
-	m.emitRequestCreated(meta, approvalLink)
+	if publishToHub {
+		m.emitRequestCreated(meta, approvalLink)
+	} else if roomMissingForHub {
+		log.Info().
+			Str("module", "approval_adapter").
+			Str("room", room).
+			Str("request_id", meta.RequestID).
+			Msg("suppressing approval hub push for non-existent room")
+	}
 	pollURL := base.String() + "agent/requests/" + meta.RequestID
 	identity := m.pendingRequestIdentityWithBase(base.String(), room, meta.RequestID, meta.Label, requestStatusPending)
 	setAgentIdentityHeaders(w.Header(), identity)
@@ -693,16 +726,18 @@ func (m *Manager) handleUpdateRequest(w http.ResponseWriter, r *http.Request, re
 	}
 	switch res.status {
 	case requestStatusPending:
-		m.emitRequestUpdated(PendingRequestMetadata{
-			RequestID:           res.requestID,
-			UserCode:            res.userCode,
-			RoomName:            res.roomName,
-			Label:               res.label,
-			RequestedTTLSeconds: res.requestedTTLSeconds,
-			RequestedSliding:    res.requestedSliding,
-			Metadata:            res.metadata,
-			ExpiresAt:           res.expiresAt,
-		}, m.serviceWebURL(r, res.roomName, res.approvalURL))
+		if res.publishToHub {
+			m.emitRequestUpdated(PendingRequestMetadata{
+				RequestID:           res.requestID,
+				UserCode:            res.userCode,
+				RoomName:            res.roomName,
+				Label:               res.label,
+				RequestedTTLSeconds: res.requestedTTLSeconds,
+				RequestedSliding:    res.requestedSliding,
+				Metadata:            res.metadata,
+				ExpiresAt:           res.expiresAt,
+			}, m.serviceWebURL(r, res.roomName, res.approvalURL))
+		}
 		identity := m.pendingRequestIdentity(r, res.roomName, res.requestID, res.label, requestStatusPending)
 		setAgentIdentityHeaders(w.Header(), identity)
 		writeJSON(w, http.StatusOK, struct {
@@ -800,7 +835,9 @@ func (m *Manager) handleCancelRequest(w http.ResponseWriter, r *http.Request, re
 	statusCode := http.StatusGone
 	if transitioned {
 		statusCode = http.StatusOK
-		m.emitRequestResolved(res.requestID, "cancelled", "requester", "Cancelled by requester", nil, res.metadata)
+		if res.publishToHub {
+			m.emitRequestResolved(res.requestID, "cancelled", "requester", "Cancelled by requester", nil, res.metadata)
+		}
 	}
 	writeJSON(w, statusCode, struct {
 		Status        requestStatus `json:"status"`
