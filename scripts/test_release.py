@@ -356,6 +356,40 @@ else:
         self.commit()
         self.assertNotEqual(release.make_plan(self.root, image="fingerprint-chromium")["browser_key"], fp_plan["browser_key"])
 
+    def test_optional_fingerprint_firefox_plan_is_isolated_and_deterministic(self):
+        self.put(
+            f"{release.FINGERPRINT_FIREFOX_CONTEXT}/Dockerfile",
+            "FROM example/firefox@sha256:" + "1" * 64 + "\n"
+            "COPY launch.py /usr/local/bin/neko-fingerprint-firefox-launch\n"
+            "COPY enable.py /tmp/enable.py\n",
+        )
+        self.put(f"{release.FINGERPRINT_FIREFOX_CONTEXT}/launch.py", "print('launch')\n")
+        self.put(f"{release.FINGERPRINT_FIREFOX_CONTEXT}/enable.py", "print('enable')\n")
+        self.commit()
+
+        default_plan = self.plan()
+        self.assertEqual([i["name"] for i in default_plan["images"]], ["manager", "browser"])
+
+        ff_plan = release.make_plan(self.root, image="fingerprint-firefox")
+        self.assertEqual(len(ff_plan["images"]), 1)
+        ff = ff_plan["images"][0]
+        self.assertEqual(ff["name"], "fingerprint-firefox")
+        self.assertEqual(ff["image"], "docker.io/ylangylang/neko-fingerprint-firefox")
+        self.assertEqual(ff["channel"], "docker.io/ylangylang/neko-fingerprint-firefox:single-port")
+        self.assertEqual(ff["tag"], f"docker.io/ylangylang/neko-fingerprint-firefox:single-port-{ff_plan['browser_key'][:12]}")
+        self.assertEqual(ff["context"], release.FINGERPRINT_FIREFOX_CONTEXT)
+        self.assertEqual(ff_plan["browser_inputs"], ["Dockerfile", "enable.py", "launch.py"])
+        self.assertNotEqual(ff_plan["browser_key"], default_plan["browser_key"])
+
+        # Editing room-cdp does not change fingerprint-firefox hash, and vice versa.
+        self.put(f"{release.BROWSER_CONTEXT}/enable.py", "print('changed cdp')\n")
+        self.commit()
+        self.assertEqual(release.make_plan(self.root, image="fingerprint-firefox")["browser_key"], ff_plan["browser_key"])
+
+        self.put(f"{release.FINGERPRINT_FIREFOX_CONTEXT}/launch.py", "print('changed ff')\n")
+        self.commit()
+        self.assertNotEqual(release.make_plan(self.root, image="fingerprint-firefox")["browser_key"], ff_plan["browser_key"])
+
 
 class RegistryTests(unittest.TestCase):
     def test_manifest_probe_returns_digest_without_layer_pull(self):

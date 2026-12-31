@@ -17,6 +17,7 @@ import tempfile
 PLATFORM = "linux/amd64"
 BROWSER_CONTEXT = "examples/single-port-relay/room-cdp"
 FINGERPRINT_BROWSER_CONTEXT = "examples/single-port-relay/room-fingerprint-chromium"
+FINGERPRINT_FIREFOX_CONTEXT = "examples/single-port-relay/room-fingerprint-firefox"
 CHANNEL = "single-port"
 
 
@@ -95,6 +96,10 @@ def make_plan(root, repository=None, namespace=None, source="HEAD", image=None):
         inputs = browser_inputs(root, commit, context=FINGERPRINT_BROWSER_CONTEXT)
         key = browser_key(inputs, namespace=b"neko-room-fingerprint-chromium-v1")
         specs = (("fingerprint-chromium", "neko-fingerprint-chromium", key[:12], FINGERPRINT_BROWSER_CONTEXT, key),)
+    elif image == "fingerprint-firefox":
+        inputs = browser_inputs(root, commit, context=FINGERPRINT_FIREFOX_CONTEXT)
+        key = browser_key(inputs, namespace=b"neko-room-fingerprint-firefox-v1")
+        specs = (("fingerprint-firefox", "neko-fingerprint-firefox", key[:12], FINGERPRINT_FIREFOX_CONTEXT, key),)
     else:
         inputs = browser_inputs(root, commit, context=BROWSER_CONTEXT)
         key = browser_key(inputs)
@@ -158,7 +163,7 @@ def emit_plan(plan, output=None, github_output=None):
         print(json.dumps(plan, indent=2))
     if github_output:
         if len(plan["images"]) != 1:
-            raise ValueError("--github-output requires --image manager|browser|fingerprint-chromium")
+            raise ValueError("--github-output requires --image manager|browser|fingerprint-chromium|fingerprint-firefox")
         # These are STEP outputs, never job outputs: a secret Docker Hub username
         # in an image ref would cause Actions to suppress a cross-job output.
         values = dict(plan["images"][0], platform=plan["platform"])
@@ -311,8 +316,8 @@ def main():
     parser.add_argument("--dry-run", action="store_true", help="Publish: print an offline plan without side effects")
     parser.add_argument("--output", help="JSON file (publish/promote/manifest default: release.json)")
     parser.add_argument("--github-output", help="Plan: append selected image STEP outputs to this Actions file")
-    parser.add_argument("--image", choices=("manager", "browser", "fingerprint-chromium"),
-                        help="Select one image (including optional fingerprint-chromium)")
+    parser.add_argument("--image", choices=("manager", "browser", "fingerprint-chromium", "fingerprint-firefox"),
+                        help="Select one image (including optional fingerprint-chromium / fingerprint-firefox)")
     parser.add_argument("--summary", help="Append a human-readable release table to this file")
     parser.add_argument("--component", choices=("go", "client", "adapter"), help="Check: required component")
     parser.add_argument("--builder", default="neko-release", help="Manual publisher's persistent buildx builder")
