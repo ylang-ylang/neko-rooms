@@ -46,3 +46,37 @@ func TestRoomCreateClassifiesPolicyErrorsWithoutFlatteningDockerFailures(t *test
 		})
 	}
 }
+
+type captureCreateRooms struct {
+	types.RoomManager
+	defaultShm int64
+	got        types.RoomSettings
+}
+
+func (f *captureCreateRooms) DefaultShmSize() int64 { return f.defaultShm }
+
+func (f *captureCreateRooms) Create(_ context.Context, settings types.RoomSettings) (string, error) {
+	f.got = settings
+	return "aaaaaaaaaaaa", nil
+}
+
+func (f *captureCreateRooms) GetEntry(_ context.Context, id string) (*types.RoomEntry, error) {
+	return &types.RoomEntry{ID: id, Name: "demo"}, nil
+}
+
+func TestRoomCreateRespectsConfiguredDefaultShmSize(t *testing.T) {
+	rooms := &captureCreateRooms{defaultShm: 512 * 1024 * 1024}
+	manager := &ApiManagerCtx{rooms: rooms}
+	router := chi.NewRouter()
+	router.Post("/rooms", manager.roomCreate)
+
+	req := httptest.NewRequest("POST", "/rooms?start=false", strings.NewReader(`{"api_version":3,"neko_image":"neko:v3"}`))
+	res := httptest.NewRecorder()
+	router.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", res.Code, res.Body.String())
+	}
+	if rooms.got.Resources.ShmSize != 512*1024*1024 {
+		t.Fatalf("ShmSize = %d, want %d", rooms.got.Resources.ShmSize, 512*1024*1024)
+	}
+}

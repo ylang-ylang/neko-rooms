@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
 	"github.com/docker/docker/client"
@@ -161,6 +163,8 @@ func (main *MainCtx) Start() {
 		ApprovalHubURL:       main.Configs.Server.ApprovalHub.URL,
 		ApprovalHubServiceID: main.Configs.Server.ApprovalHub.ServiceID,
 		ApprovalHubSecret:    main.Configs.Server.ApprovalHub.Secret,
+		WakeOnDemand:         main.Configs.Room.WakeOnDemand,
+		Activity:             main.roomManager.Activity(),
 	})
 	if err != nil {
 		main.logger.Panic().Err(err).Msg("invalid Agent CDP configuration")
@@ -188,9 +192,20 @@ func (main *MainCtx) Start() {
 		main.agentManager,
 	)
 
-	main.proxyManager = proxy.New(
+	ownerAuthStatusURL := ""
+	if mode, err := main.Configs.Server.Admin.AuthenticationMode(); err == nil && mode != "none" {
+		adminPrefix := strings.TrimSuffix(path.Join("/", main.Configs.Server.Admin.PathPrefix), "/")
+		ownerAuthStatusURL = adminPrefix + "/auth/status"
+	}
+	main.proxyManager = proxy.NewWithOptions(
 		main.roomManager,
-		main.Configs.Room.WaitEnabled,
+		proxy.Options{
+			WaitEnabled:        main.Configs.Room.WaitEnabled,
+			WakeOnDemand:       main.Configs.Room.WakeOnDemand,
+			TrustProxy:         main.Configs.Server.Proxy,
+			OwnerAuthStatusURL: ownerAuthStatusURL,
+			Activity:           main.roomManager.Activity(),
+		},
 	)
 	main.proxyManager.Start()
 

@@ -28,6 +28,10 @@ type roomLookup interface {
 	GetEntryByName(context.Context, string) (*types.RoomEntry, error)
 }
 
+type roomWaker interface {
+	WakeAndWaitCDP(context.Context, string) error
+}
+
 type Manager struct {
 	rooms          roomLookup
 	registry       *registry
@@ -37,6 +41,8 @@ type Manager struct {
 	adminPrefix    string
 	roomPathPrefix string
 	hasRoomPrefix  bool
+	wakeOnDemand   bool
+	activity       types.ActivityRecorder
 	transport      *http.Transport
 	dialer         websocket.Dialer
 }
@@ -50,6 +56,8 @@ type Options struct {
 	ApprovalHubServiceID string
 	ApprovalHubSecret    string
 	ApprovalHubClient    *http.Client
+	WakeOnDemand         bool
+	Activity             types.ActivityRecorder
 }
 
 func New(rooms roomLookup, publicURL string, adminPathPrefix ...string) (*Manager, error) {
@@ -100,6 +108,8 @@ func NewWithOptions(rooms roomLookup, opts Options) (*Manager, error) {
 		adminPrefix:    cleanPrefix,
 		roomPathPrefix: cleanRoomPrefix,
 		hasRoomPrefix:  hasRoomPrefix,
+		wakeOnDemand:   opts.WakeOnDemand,
+		activity:       opts.Activity,
 		transport: &http.Transport{
 			DialContext:           dial,
 			ResponseHeaderTimeout: 10 * time.Second,

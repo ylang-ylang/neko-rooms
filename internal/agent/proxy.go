@@ -16,6 +16,8 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
+
+	"github.com/m1k1o/neko-rooms/internal/types"
 )
 
 const (
@@ -75,6 +77,11 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer m.registry.release(record, session)
 	r = r.WithContext(session.ctx)
 
+	if m.activity != nil {
+		m.activity.BeginAgentSession(room)
+		defer m.activity.EndAgentSession(room)
+	}
+
 	meta := m.registry.metadataOf(record)
 	identity := m.activeKeyIdentity(r, meta)
 	setAgentIdentityHeaders(w.Header(), identity)
@@ -85,9 +92,36 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !entry.Running || entry.Paused {
+	if entry.Paused {
 		http.Error(w, "managed room is stopped or paused", http.StatusServiceUnavailable)
 		return
+	}
+	if !entry.Running {
+		waker, canWake := m.rooms.(roomWaker)
+		if !m.wakeOnDemand || !canWake {
+			http.Error(w, "managed room is stopped or paused", http.StatusServiceUnavailable)
+			return
+		}
+		if !containerID.MatchString(entry.ID) {
+			http.Error(w, "managed room has an invalid container ID", http.StatusBadGateway)
+			return
+		}
+		if err := waker.WakeAndWaitCDP(r.Context(), entry.ID); err != nil {
+			if errors.Is(err, types.ErrRoomPaused) {
+				http.Error(w, "managed room is stopped or paused", http.StatusServiceUnavailable)
+				return
+			}
+			http.Error(w, "unable to wake managed room for CDP", http.StatusServiceUnavailable)
+			return
+		}
+		entry, ok = m.lookupRoom(w, r, room)
+		if !ok {
+			return
+		}
+		if !entry.Running || entry.Paused {
+			http.Error(w, "managed room is stopped or paused", http.StatusServiceUnavailable)
+			return
+		}
 	}
 	if !containerID.MatchString(entry.ID) {
 		http.Error(w, "managed room has an invalid container ID", http.StatusBadGateway)
@@ -111,7 +145,7 @@ func (m *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if isDevToolsPath(upstreamPath) && websocket.IsWebSocketUpgrade(r) {
 		upstream.Scheme = "ws"
-		m.proxyWebSocket(w, r, record, session, upstream, identity)
+		m.proxyWebSocket(w, r, room, record, session, upstream, identity)
 		return
 	}
 	if upstreamPath != "/json" && !strings.HasPrefix(upstreamPath, "/json/") {
@@ -389,7 +423,7 @@ func rewriteDevToolsFrontendURL(raw string, public *url.URL) (string, error) {
 	return parsed.String(), nil
 }
 
-func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record *keyRecord, session *session, upstreamURL *url.URL, identity AgentIdentity) {
+func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, room string, record *keyRecord, session *session, upstreamURL *url.URL, identity AgentIdentity) {
 	dialer := m.dialer
 	dial := dialer.NetDialContext
 	dialer.NetDialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -440,6 +474,9 @@ func (m *Manager) proxyWebSocket(w http.ResponseWriter, r *http.Request, record 
 	go func() {
 		relayWebSocket(upstream, client, func() {
 			m.registry.touch(record)
+			if m.activity != nil {
+				m.activity.Touch(room)
+			}
 		})
 		session.close()
 		close(done)

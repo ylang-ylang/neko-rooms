@@ -2,11 +2,13 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	dockerNames "github.com/docker/docker/daemon/names"
 	"github.com/rs/zerolog/log"
@@ -47,6 +49,13 @@ type Room struct {
 	InstanceName    string
 	InstanceUrl     *url.URL
 	InstanceNetwork string
+
+	DefaultResources DefaultResources
+
+	IdleStopTimeout   time.Duration
+	IdleCheckInterval time.Duration
+	WakeOnDemand      bool
+	WakeTimeout       time.Duration
 
 	Traefik Traefik
 }
@@ -119,6 +128,70 @@ func (Room) Init(cmd *cobra.Command) error {
 
 	cmd.PersistentFlags().Int("stop_timeout", 10, "timeout in seconds for stopping the room with SIGTERM, after that SIGKILL is used (0 to disable, -1 to wait forever)")
 	if err := viper.BindPFlag("stop_timeout", cmd.PersistentFlags().Lookup("stop_timeout")); err != nil {
+		return err
+	}
+
+	// Default container resource quotas
+
+	cmd.PersistentFlags().String("default.memory", "", "default hard memory limit for room containers (e.g. 3GiB, 3221225472; empty/0 = unlimited)")
+	if err := viper.BindPFlag("default.memory", cmd.PersistentFlags().Lookup("default.memory")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("default.memory_reservation", "", "default soft memory reservation for room containers (e.g. 1536MiB; empty/0 = unlimited)")
+	if err := viper.BindPFlag("default.memory_reservation", cmd.PersistentFlags().Lookup("default.memory_reservation")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("default.memory_swap", "", "default memory+swap limit for room containers (e.g. 3GiB, -1 for unlimited swap; empty/0 defaults to memory limit when memory > 0)")
+	if err := viper.BindPFlag("default.memory_swap", cmd.PersistentFlags().Lookup("default.memory_swap")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Float64("default.cpus", 0, "default CPU quota for room containers in cores (e.g. 2 or 1.5; 0 = unlimited)")
+	if err := viper.BindPFlag("default.cpus", cmd.PersistentFlags().Lookup("default.cpus")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Int64("default.cpu_shares", 0, "default CPU shares weight for room containers (0 = Docker default)")
+	if err := viper.BindPFlag("default.cpu_shares", cmd.PersistentFlags().Lookup("default.cpu_shares")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Int64("default.pids_limit", 0, "default maximum PIDs for room containers (0 = unlimited)")
+	if err := viper.BindPFlag("default.pids_limit", cmd.PersistentFlags().Lookup("default.pids_limit")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("default.shm_size", "", "default /dev/shm size for room containers (e.g. 512MiB; empty/0 = 2GB legacy API default)")
+	if err := viper.BindPFlag("default.shm_size", cmd.PersistentFlags().Lookup("default.shm_size")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Int("default.oom_score_adj", 0, "default OOM score adjustment for new room containers (-1000..1000; 0 = unset)")
+	if err := viper.BindPFlag("default.oom_score_adj", cmd.PersistentFlags().Lookup("default.oom_score_adj")); err != nil {
+		return err
+	}
+
+	// Idle auto-stop and on-demand wake
+
+	cmd.PersistentFlags().Duration("idle.stop_timeout", 0, "stop running rooms after this duration with no active human/agent sessions (0 = disabled)")
+	if err := viper.BindPFlag("idle.stop_timeout", cmd.PersistentFlags().Lookup("idle.stop_timeout")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Duration("idle.check_interval", time.Minute, "interval between idle room checks")
+	if err := viper.BindPFlag("idle.check_interval", cmd.PersistentFlags().Lookup("idle.check_interval")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Bool("wake.on_demand", false, "enable transparent on-demand wake for stopped rooms (Owner/Agent auto-wake, Guest wake button)")
+	if err := viper.BindPFlag("wake.on_demand", cmd.PersistentFlags().Lookup("wake.on_demand")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Duration("wake.timeout", 25*time.Second, "maximum time to wait for a stopped room to wake and become ready for CDP")
+	if err := viper.BindPFlag("wake.timeout", cmd.PersistentFlags().Lookup("wake.timeout")); err != nil {
 		return err
 	}
 
@@ -236,6 +309,69 @@ func (s *Room) Set() {
 	s.Labels = viper.GetStringSlice("labels")
 	s.WaitEnabled = viper.GetBool("wait_enabled")
 	s.StopTimeoutSec = viper.GetInt("stop_timeout")
+
+	mem, err := ParseByteSize(viper.GetString("default.memory"))
+	if err != nil {
+		panic(fmt.Errorf("invalid default.memory: %w", err))
+	}
+	memRes, err := ParseByteSize(viper.GetString("default.memory_reservation"))
+	if err != nil {
+		panic(fmt.Errorf("invalid default.memory_reservation: %w", err))
+	}
+	memSwap, err := ParseMemorySwap(viper.GetString("default.memory_swap"))
+	if err != nil {
+		panic(fmt.Errorf("invalid default.memory_swap: %w", err))
+	}
+	shmSize, err := ParseByteSize(viper.GetString("default.shm_size"))
+	if err != nil {
+		panic(fmt.Errorf("invalid default.shm_size: %w", err))
+	}
+	cpus := viper.GetFloat64("default.cpus")
+	if math.IsNaN(cpus) || math.IsInf(cpus, 0) || cpus < 0 {
+		panic(fmt.Errorf("invalid default.cpus: must be non-negative"))
+	}
+	cpuShares := viper.GetInt64("default.cpu_shares")
+	if cpuShares < 0 {
+		panic(fmt.Errorf("invalid default.cpu_shares: must be non-negative"))
+	}
+	pidsLimit := viper.GetInt64("default.pids_limit")
+	if pidsLimit < 0 {
+		panic(fmt.Errorf("invalid default.pids_limit: must be non-negative"))
+	}
+	oomScoreAdj := viper.GetInt("default.oom_score_adj")
+	if oomScoreAdj < -1000 || oomScoreAdj > 1000 {
+		panic(fmt.Errorf("invalid default.oom_score_adj: must be between -1000 and 1000"))
+	}
+	if mem > 0 && memRes >= mem {
+		panic(fmt.Errorf("invalid default.memory_reservation: must be strictly less than default.memory"))
+	}
+	if mem > 0 && memSwap > 0 && memSwap < mem {
+		panic(fmt.Errorf("invalid default.memory_swap: must be >= default.memory or -1"))
+	}
+	s.DefaultResources = DefaultResources{
+		Memory:            mem,
+		MemoryReservation: memRes,
+		MemorySwap:        memSwap,
+		NanoCPUs:          int64(math.Round(cpus * 1e9)),
+		CPUShares:         cpuShares,
+		PidsLimit:         pidsLimit,
+		ShmSize:           shmSize,
+		OomScoreAdj:       oomScoreAdj,
+	}
+
+	s.IdleStopTimeout = viper.GetDuration("idle.stop_timeout")
+	if s.IdleStopTimeout < 0 {
+		panic(fmt.Errorf("invalid idle.stop_timeout: must be non-negative"))
+	}
+	s.IdleCheckInterval = viper.GetDuration("idle.check_interval")
+	if s.IdleCheckInterval <= 0 {
+		s.IdleCheckInterval = time.Minute
+	}
+	s.WakeOnDemand = viper.GetBool("wake.on_demand")
+	s.WakeTimeout = viper.GetDuration("wake.timeout")
+	if s.WakeTimeout <= 0 {
+		s.WakeTimeout = 25 * time.Second
+	}
 
 	s.StorageEnabled = viper.GetBool("storage.enabled")
 	s.StorageInternal = viper.GetString("storage.internal")

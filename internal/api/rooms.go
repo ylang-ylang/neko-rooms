@@ -42,6 +42,10 @@ func roomSettingsErrorStatus(err error) int {
 	return profileErrorStatus(err)
 }
 
+type defaultShmProvider interface {
+	DefaultShmSize() int64
+}
+
 func (manager *ApiManagerCtx) roomCreate(w http.ResponseWriter, r *http.Request) {
 	var start = true // default value
 	if s := r.URL.Query().Get("start"); s != "" {
@@ -53,11 +57,18 @@ func (manager *ApiManagerCtx) roomCreate(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
+	defaultShm := int64(2 * 1e9)
+	if provider, ok := manager.rooms.(defaultShmProvider); ok {
+		if configured := provider.DefaultShmSize(); configured > 0 {
+			defaultShm = configured
+		}
+	}
+
 	// Default values
 	request := types.RoomSettings{
 		MaxConnections: 10,
 		Resources: types.RoomResources{
-			ShmSize: 2 * 1e9,
+			ShmSize: defaultShm,
 		},
 	}
 

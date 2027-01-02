@@ -68,12 +68,16 @@ type RoomMount struct {
 }
 
 type RoomResources struct {
-	CPUShares int64    `json:"cpu_shares"` // relative weight vs. other containers
-	NanoCPUs  int64    `json:"nano_cpus"`  // in units of 10^-9 CPUs
-	ShmSize   int64    `json:"shm_size"`   // in bytes
-	Memory    int64    `json:"memory"`     // in bytes
-	Gpus      []string `json:"gpus"`       // gpu opts
-	Devices   []string `json:"devices"`
+	CPUShares         int64    `json:"cpu_shares"`                   // relative weight vs. other containers
+	NanoCPUs          int64    `json:"nano_cpus"`                    // in units of 10^-9 CPUs
+	ShmSize           int64    `json:"shm_size"`                     // in bytes
+	Memory            int64    `json:"memory"`                       // in bytes
+	MemoryReservation int64    `json:"memory_reservation,omitempty"` // soft memory limit in bytes
+	MemorySwap        int64    `json:"memory_swap,omitempty"`        // total memory+swap in bytes (-1 unlimited, ==Memory for no swap)
+	PidsLimit         *int64   `json:"pids_limit,omitempty"`         // max container PIDs
+	OomScoreAdj       *int     `json:"oom_score_adj,omitempty"`      // OOM killer score adjustment (-1000..1000)
+	Gpus              []string `json:"gpus"`                         // gpu opts
+	Devices           []string `json:"devices"`
 }
 
 type RoomSettings struct {
@@ -233,6 +237,15 @@ type RoomEvent struct {
 
 var ErrRoomNotFound = fmt.Errorf("room not found")
 var ErrRoomNameConflict = fmt.Errorf("room name or storage already exists")
+var ErrRoomPaused = fmt.Errorf("room is paused")
+
+type ActivityRecorder interface {
+	Touch(roomName string)
+	BeginHumanSession(roomName string)
+	EndHumanSession(roomName string)
+	BeginAgentSession(roomName string)
+	EndAgentSession(roomName string)
+}
 
 // RoomCloneRequest deliberately excludes settings and credentials: the manager
 // reads the authoritative source configuration, never a frontend round trip.

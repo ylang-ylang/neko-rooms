@@ -48,12 +48,15 @@ const (
 func New(client *dockerClient.Client, config *config.Room) *RoomManagerCtx {
 	logger := log.With().Str("module", "room").Logger()
 
-	return &RoomManagerCtx{
-		logger: logger,
-		config: config,
-		client: client,
-		events: newEvents(config, client),
+	m := &RoomManagerCtx{
+		logger:   logger,
+		config:   config,
+		client:   client,
+		events:   newEvents(config, client),
+		activity: NewActivityTracker(),
 	}
+	m.initMu.Do(m.initRuntimeState)
+	return m
 }
 
 type RoomManagerCtx struct {
@@ -66,6 +69,26 @@ type RoomManagerCtx struct {
 	// Read-only listing and viewer/CDP traffic remain independent.
 	lifecycle sync.Mutex
 	cdpDial   func(context.Context, string, string) (net.Conn, error)
+
+	initMu       sync.Once
+	activity     *ActivityTracker
+	roomLocksMu  sync.Mutex
+	roomLocks    map[string]*sync.Mutex
+	wakeMu       sync.Mutex
+	startFlights map[string]*wakeFlight
+	idleCancel   context.CancelFunc
+	idleWg       sync.WaitGroup
+
+	// Overridable timings for unit tests.
+	idleCheckpointTimeout time.Duration
+	cdpReadyPollInterval  time.Duration
+}
+
+func (manager *RoomManagerCtx) DefaultShmSize() int64 {
+	if manager.config == nil {
+		return 0
+	}
+	return manager.config.DefaultResources.ShmSize
 }
 
 func (manager *RoomManagerCtx) Config() types.RoomsConfig {
@@ -162,10 +185,21 @@ func (manager *RoomManagerCtx) ExportAsDockerCompose(ctx context.Context) ([]byt
 		}
 
 		// resources
+		if containerJson.HostConfig.CPUShares > 0 {
+			service["cpu_shares"] = containerJson.HostConfig.CPUShares
+		}
+		if containerJson.HostConfig.PidsLimit != nil && *containerJson.HostConfig.PidsLimit > 0 {
+			service["pids_limit"] = *containerJson.HostConfig.PidsLimit
+		}
+		if containerJson.HostConfig.OomScoreAdj != 0 {
+			service["oom_score_adj"] = containerJson.HostConfig.OomScoreAdj
+		}
+		if containerJson.HostConfig.MemorySwap != 0 {
+			service["memswap_limit"] = containerJson.HostConfig.MemorySwap
+		}
 		resources := map[string]any{}
 		{
 			limits := map[string]string{}
-			// TODO: CPUShares
 			if containerJson.HostConfig.NanoCPUs > 0 {
 				limits["cpus"] = fmt.Sprintf("%f", float64(containerJson.HostConfig.NanoCPUs)/1000000000)
 			}
@@ -176,6 +210,10 @@ func (manager *RoomManagerCtx) ExportAsDockerCompose(ctx context.Context) ([]byt
 				resources["limits"] = limits
 			}
 
+			reservations := map[string]any{}
+			if containerJson.HostConfig.MemoryReservation > 0 {
+				reservations["memory"] = fmt.Sprintf("%dM", containerJson.HostConfig.MemoryReservation/1024/1024)
+			}
 			deviceRequests := []any{}
 			for _, device := range containerJson.HostConfig.DeviceRequests {
 				deviceRequests = append(deviceRequests, map[string]any{
@@ -185,9 +223,10 @@ func (manager *RoomManagerCtx) ExportAsDockerCompose(ctx context.Context) ([]byt
 				})
 			}
 			if len(deviceRequests) > 0 {
-				resources["reservations"] = map[string]any{
-					"devices": deviceRequests,
-				}
+				reservations["devices"] = deviceRequests
+			}
+			if len(reservations) > 0 {
+				resources["reservations"] = reservations
 			}
 		}
 		if len(resources) > 0 {
@@ -773,6 +812,14 @@ func (manager *RoomManagerCtx) create(ctx context.Context, settings types.RoomSe
 		config.Entrypoint, config.Cmd = privateContainerCommand(image, mode)
 	}
 
+	if manager.config != nil {
+		settings.Resources = applyDefaultResources(settings.Resources, manager.config.DefaultResources)
+	}
+	oomScoreAdj := 0
+	if settings.Resources.OomScoreAdj != nil {
+		oomScoreAdj = *settings.Resources.OomScoreAdj
+	}
+
 	hostConfig := &dockerContainer.HostConfig{
 		// Port mapping between the exposed port (container) and the host
 		PortBindings: portBindings,
@@ -791,15 +838,20 @@ func (manager *RoomManagerCtx) create(ctx context.Context, settings types.RoomSe
 		},
 		// Total shm memory usage
 		ShmSize: settings.Resources.ShmSize,
+		// OOM killer score adjustment
+		OomScoreAdj: oomScoreAdj,
 		// Mounts specs used by the container
 		Mounts: mounts,
 		// Resources contains container's resources (cgroups config, ulimits...)
 		Resources: dockerContainer.Resources{
-			CPUShares:      settings.Resources.CPUShares,
-			NanoCPUs:       settings.Resources.NanoCPUs,
-			Memory:         settings.Resources.Memory,
-			DeviceRequests: deviceRequests,
-			Devices:        devices,
+			CPUShares:         settings.Resources.CPUShares,
+			NanoCPUs:          settings.Resources.NanoCPUs,
+			Memory:            settings.Resources.Memory,
+			MemoryReservation: settings.Resources.MemoryReservation,
+			MemorySwap:        settings.Resources.MemorySwap,
+			PidsLimit:         settings.Resources.PidsLimit,
+			DeviceRequests:    deviceRequests,
+			Devices:           devices,
 		},
 		// DNS
 		DNS: settings.DNS,
@@ -1008,13 +1060,28 @@ func (manager *RoomManagerCtx) GetSettings(ctx context.Context, id string) (*typ
 			}
 		}
 
+		var pidsLimit *int64
+		if container.HostConfig.PidsLimit != nil && *container.HostConfig.PidsLimit != 0 {
+			v := *container.HostConfig.PidsLimit
+			pidsLimit = &v
+		}
+		var oomScoreAdj *int
+		if container.HostConfig.OomScoreAdj != 0 {
+			v := container.HostConfig.OomScoreAdj
+			oomScoreAdj = &v
+		}
+
 		roomResources = types.RoomResources{
-			CPUShares: container.HostConfig.CPUShares,
-			NanoCPUs:  container.HostConfig.NanoCPUs,
-			ShmSize:   container.HostConfig.ShmSize,
-			Memory:    container.HostConfig.Memory,
-			Gpus:      gpus,
-			Devices:   devices,
+			CPUShares:         container.HostConfig.CPUShares,
+			NanoCPUs:          container.HostConfig.NanoCPUs,
+			ShmSize:           container.HostConfig.ShmSize,
+			Memory:            container.HostConfig.Memory,
+			MemoryReservation: container.HostConfig.MemoryReservation,
+			MemorySwap:        container.HostConfig.MemorySwap,
+			PidsLimit:         pidsLimit,
+			OomScoreAdj:       oomScoreAdj,
+			Gpus:              gpus,
+			Devices:           devices,
 		}
 	}
 
@@ -1246,10 +1313,15 @@ func (manager *RoomManagerCtx) EventsLoopStart() {
 	if err != nil {
 		manager.logger.Error().Err(err).Msg("cannot reconcile persistent profiles")
 	}
+	if err := manager.ReconcileResources(context.Background()); err != nil {
+		manager.logger.Error().Err(err).Msg("cannot reconcile default room resource quotas")
+	}
 	manager.events.Start()
+	manager.startIdleLoop()
 }
 
 func (manager *RoomManagerCtx) EventsLoopStop() error {
+	manager.stopIdleLoop()
 	return manager.events.Shutdown()
 }
 

@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/m1k1o/neko-rooms/internal/config"
 	"github.com/m1k1o/neko-rooms/internal/types"
@@ -44,6 +47,10 @@ type events struct {
 
 	runningRooms prometheus.Gauge
 	totalRooms   prometheus.Counter
+
+	readyPollInterval time.Duration
+	readyTimeout      time.Duration
+	dialContext       func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func newEvents(config *config.Room, client *dockerClient.Client) *events {
@@ -152,6 +159,7 @@ func (e *events) Start() {
 					e.totalRooms.Inc()
 				case dockerEvents.ActionStart:
 					action = types.RoomEventStarted
+					e.setRoomNotReady(roomId)
 					e.waitForRoomReady(roomId, labels)
 					e.runningRooms.Inc()
 				case dockerEvents.ActionHealthStatusHealthy:
@@ -188,8 +196,9 @@ func (e *events) Start() {
 }
 
 func (e *events) Shutdown() error {
-	e.cancel()
-	close(e.roomsReadyCh)
+	if e.cancel != nil {
+		e.cancel()
+	}
 	e.wg.Wait()
 	return nil
 }
@@ -203,43 +212,113 @@ func (e *events) waitForRoomReady(roomId string, labels map[string]string) {
 	go func() {
 		defer e.wg.Done()
 
-		// check if room is ready
-		exec, err := e.client.ContainerExecCreate(e.ctx, roomId, dockerContainer.ExecOptions{
-			AttachStdout: true,
-			Cmd: []string{
-				"/bin/bash", "-c",
-				fmt.Sprintf(`for ((a=1; a<=5; a++)); do (echo > /dev/tcp/localhost/%d) >/dev/null && echo -n OK && exit; sleep 1; done; exit`, frontendPort),
-			},
-		})
-		if err != nil {
-			e.logger.Err(err).Msg("failed to create exec")
+		port := strconv.Itoa(frontendPort)
+		if p := strings.TrimSpace(labels["m1k1o.neko_rooms.proxy.port"]); p != "" {
+			port = p
+		}
+
+		if e.config != nil && e.config.InstanceNetwork == "" && e.dialContext == nil {
+			e.waitForRoomReadyExec(roomId, labels, port)
 			return
 		}
 
-		conn, err := e.client.ContainerExecAttach(e.ctx, exec.ID, dockerContainer.ExecAttachOptions{})
-		if err != nil {
-			e.logger.Err(err).Msg("failed to attach exec")
-			return
+		pollInterval := e.readyPollInterval
+		if pollInterval <= 0 {
+			pollInterval = 250 * time.Millisecond
 		}
-		defer conn.Close()
-
-		data, err := io.ReadAll(conn.Reader)
-		if err != nil {
-			e.logger.Err(err).Msg("failed to read exec")
-			return
+		timeout := e.readyTimeout
+		if timeout <= 0 {
+			timeout = 20 * time.Second
+		}
+		dialFn := e.dialContext
+		if dialFn == nil {
+			dialFn = (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext
 		}
 
-		if strings.HasSuffix(string(data), "OK") {
-			e.logger.Debug().Str("id", roomId).Msg("room ready")
-			e.roomsReadyCh <- roomReady{
-				id:     roomId,
-				labels: labels,
+		addr := net.JoinHostPort(roomId, port)
+		deadline := time.Now().Add(timeout)
+
+		tryDial := func() bool {
+			dialCtx, cancel := context.WithTimeout(e.ctx, 500*time.Millisecond)
+			defer cancel()
+			conn, err := dialFn(dialCtx, "tcp", addr)
+			if err != nil {
+				return false
+			}
+			_ = conn.Close()
+			return true
+		}
+
+		if tryDial() {
+			e.logger.Debug().Str("id", roomId).Str("addr", addr).Msg("room ready (tcp)")
+			select {
+			case e.roomsReadyCh <- roomReady{id: roomId, labels: labels}:
+			case <-e.ctx.Done():
 			}
 			return
 		}
 
-		e.logger.Warn().Str("id", roomId).Str("data", string(data)).Msg("room not ready")
+		ticker := time.NewTicker(pollInterval)
+		defer ticker.Stop()
+
+		for {
+			if !time.Now().Before(deadline) {
+				e.logger.Warn().Str("id", roomId).Str("addr", addr).Msg("room not ready before tcp timeout")
+				return
+			}
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-ticker.C:
+				if tryDial() {
+					e.logger.Debug().Str("id", roomId).Str("addr", addr).Msg("room ready (tcp)")
+					select {
+					case e.roomsReadyCh <- roomReady{id: roomId, labels: labels}:
+					case <-e.ctx.Done():
+					}
+					return
+				}
+			}
+		}
 	}()
+}
+
+func (e *events) waitForRoomReadyExec(roomId string, labels map[string]string, port string) {
+	exec, err := e.client.ContainerExecCreate(e.ctx, roomId, dockerContainer.ExecOptions{
+		AttachStdout: true,
+		Cmd: []string{
+			"/bin/bash", "-c",
+			fmt.Sprintf(`for ((a=1; a<=20; a++)); do (echo > /dev/tcp/localhost/%s) >/dev/null && echo -n OK && exit; sleep 1; done; exit`, port),
+		},
+	})
+	if err != nil {
+		e.logger.Err(err).Msg("failed to create exec")
+		return
+	}
+
+	conn, err := e.client.ContainerExecAttach(e.ctx, exec.ID, dockerContainer.ExecAttachOptions{})
+	if err != nil {
+		e.logger.Err(err).Msg("failed to attach exec")
+		return
+	}
+	defer conn.Close()
+
+	data, err := io.ReadAll(conn.Reader)
+	if err != nil {
+		e.logger.Err(err).Msg("failed to read exec")
+		return
+	}
+
+	if strings.HasSuffix(string(data), "OK") {
+		e.logger.Debug().Str("id", roomId).Msg("room ready (exec)")
+		select {
+		case e.roomsReadyCh <- roomReady{id: roomId, labels: labels}:
+		case <-e.ctx.Done():
+		}
+		return
+	}
+
+	e.logger.Warn().Str("id", roomId).Str("data", string(data)).Msg("room not ready")
 }
 
 func (e *events) setRoomReady(roomId string) bool {
@@ -279,7 +358,7 @@ func (e *events) broadcast(event types.RoomEvent) {
 }
 
 func (e *events) Events(ctx context.Context) (<-chan types.RoomEvent, <-chan error) {
-	messages := make(chan types.RoomEvent)
+	messages := make(chan types.RoomEvent, 16)
 	errs := make(chan error, 1)
 
 	// add listener

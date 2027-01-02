@@ -22,6 +22,7 @@ import (
 	"github.com/m1k1o/neko-rooms/internal/agent"
 	"github.com/m1k1o/neko-rooms/internal/aggregate"
 	"github.com/m1k1o/neko-rooms/internal/config"
+	"github.com/m1k1o/neko-rooms/internal/proxy"
 	"github.com/m1k1o/neko-rooms/internal/types"
 )
 
@@ -49,9 +50,28 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 	if mounter, ok := agentHandler.(approvalAdapterMounter); ok {
 		approvalAdapter = mounter
 	}
+	// Record whether this request carries a valid Owner session BEFORE stripping
+	// Owner credentials so on-demand room wake can auto-wake for authenticated
+	// Owners without ever forwarding Owner cookies or Basic credentials upstream.
+	markOwnerAuth := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authenticated := false
+			switch auth.mode {
+			case "form", "oidc":
+				authenticated = auth.sessionValid(r)
+			case "basic":
+				user, pass, ok := r.BasicAuth()
+				authenticated = ok && auth.validCredentials(user, pass)
+			}
+			if authenticated {
+				r = r.WithContext(proxy.WithOwnerAuthenticated(r.Context(), true))
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 	// Room/CDP dispatch must not receive owner cookies or cached form-mode
 	// Basic credentials, even when the legacy manager prefix is root.
-	proxyHandler = auth.withoutOwnerCredentials(proxyHandler)
+	proxyHandler = markOwnerAuth(auth.withoutOwnerCredentials(proxyHandler))
 	agentHandler = auth.withoutOwnerCredentials(agentHandler)
 
 	router := chi.NewRouter()
