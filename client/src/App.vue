@@ -11,7 +11,7 @@
 
       <v-spacer></v-spacer>
 
-      <form v-if="auth.mode === 'form'" :action="auth.logout_url" method="post" class="ml-1 ml-sm-4 flex-shrink-0">
+      <form v-if="auth.mode === 'form' || auth.mode === 'oidc'" :action="auth.logout_url" method="post" class="ml-1 ml-sm-4 flex-shrink-0">
         <v-btn type="submit" text class="px-2 px-sm-4">Sign out</v-btn>
       </form>
     </v-app-bar>

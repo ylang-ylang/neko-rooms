@@ -40,6 +40,7 @@ type adminAuth struct {
 	renewInterval time.Duration
 	now           func() time.Time
 	store         *adminSessionStore
+	oidc          *adminOIDC
 	mu            sync.Mutex
 	sessions      map[[32]byte]adminSession
 }
@@ -62,13 +63,27 @@ func newAdminAuth(cfg *config.Server) *adminAuth {
 		now:           time.Now,
 		sessions:      make(map[[32]byte]adminSession),
 	}
+	if mode == "oidc" {
+		oidcAuth, err := newAdminOIDC(cfg.Admin.OIDC, func() time.Time { return a.now() })
+		if err != nil {
+			panic(fmt.Errorf("invalid admin OIDC configuration: %w", err))
+		}
+		a.oidc = oidcAuth
+	}
 	if cfg.Admin.SessionStorePath != "" {
 		store, err := newAdminSessionStore(cfg.Admin.SessionStorePath)
 		if err != nil {
 			log.Warn().Err(err).Str("path", cfg.Admin.SessionStorePath).Msg("persistent admin session store disabled; sessions will stay in memory only")
 		} else {
 			a.store = store
-			loaded, pruned, err := store.load(a.now().UTC(), cfg.Admin.Username)
+			expectedUser := cfg.Admin.Username
+			if mode == "oidc" {
+				// OIDC sessions carry the verified IdP username (and optional local
+				// fallback sessions carry cfg.Admin.Username), so do not prune on
+				// a single static local username across restarts.
+				expectedUser = ""
+			}
+			loaded, pruned, err := store.load(a.now().UTC(), expectedUser)
 			if err != nil {
 				log.Warn().Err(err).Str("path", cfg.Admin.SessionStorePath).Msg("cannot load persistent admin sessions; starting with empty session table")
 			} else {
@@ -86,12 +101,20 @@ func newAdminAuth(cfg *config.Server) *adminAuth {
 	return a
 }
 
-func (a *adminAuth) root() string      { return a.prefix + "/" }
-func (a *adminAuth) loginURL() string  { return a.prefix + "/auth/login" }
-func (a *adminAuth) logoutURL() string { return a.prefix + "/auth/logout" }
+func (a *adminAuth) root() string            { return a.prefix + "/" }
+func (a *adminAuth) loginURL() string        { return a.prefix + "/auth/login" }
+func (a *adminAuth) logoutURL() string       { return a.prefix + "/auth/logout" }
+func (a *adminAuth) loggedOutURL() string    { return a.prefix + "/auth/logged-out" }
+func (a *adminAuth) oidcLoginURL() string    { return a.prefix + "/auth/oidc/login" }
+func (a *adminAuth) oidcCallbackURL() string { return a.prefix + "/auth/oidc/callback" }
 
 func (a *adminAuth) isAuthPath(p string) bool {
-	return p == a.prefix+"/auth/status" || p == a.loginURL() || p == a.logoutURL()
+	return p == a.prefix+"/auth/status" ||
+		p == a.loginURL() ||
+		p == a.logoutURL() ||
+		p == a.loggedOutURL() ||
+		p == a.oidcLoginURL() ||
+		p == a.oidcCallbackURL()
 }
 
 func (a *adminAuth) isAPIPath(p string) bool {
@@ -102,6 +125,9 @@ func (a *adminAuth) mount(r chi.Router) {
 	r.HandleFunc(a.prefix+"/auth/status", a.status)
 	r.HandleFunc(a.loginURL(), a.login)
 	r.HandleFunc(a.logoutURL(), a.logout)
+	r.HandleFunc(a.loggedOutURL(), a.loggedOut)
+	r.HandleFunc(a.oidcLoginURL(), a.oidcLogin)
+	r.HandleFunc(a.oidcCallbackURL(), a.oidcCallback)
 }
 
 func (a *adminAuth) validCredentials(username, password string) bool {
@@ -136,13 +162,23 @@ func (a *adminAuth) shouldRenew(sess adminSession, now time.Time) bool {
 }
 
 func (a *adminAuth) sessionValid(r *http.Request) bool {
-	return a.validateSession(nil, r)
+	_, ok := a.validateSessionUser(nil, r)
+	return ok
+}
+
+func (a *adminAuth) sessionUser(r *http.Request) (string, bool) {
+	return a.validateSessionUser(nil, r)
 }
 
 func (a *adminAuth) validateSession(w http.ResponseWriter, r *http.Request) bool {
+	_, ok := a.validateSessionUser(w, r)
+	return ok
+}
+
+func (a *adminAuth) validateSessionUser(w http.ResponseWriter, r *http.Request) (string, bool) {
 	cookie, err := r.Cookie(a.cookieName(r))
 	if err != nil || len(cookie.Value) != base64.RawURLEncoding.EncodedLen(32) {
-		return false
+		return "", false
 	}
 	key := sha256.Sum256([]byte(cookie.Value))
 	now := a.now().UTC()
@@ -154,7 +190,7 @@ func (a *adminAuth) validateSession(w http.ResponseWriter, r *http.Request) bool
 		delete(a.sessions, key)
 		a.persistLocked()
 		a.mu.Unlock()
-		return false
+		return "", false
 	}
 	if ok && w != nil && a.shouldRenew(sess, now) {
 		sess.expiresAt = now.Add(a.lifetime)
@@ -168,7 +204,10 @@ func (a *adminAuth) validateSession(w http.ResponseWriter, r *http.Request) bool
 	if renewed != nil {
 		http.SetCookie(w, a.cookie(r, cookie.Value, renewed.expiresAt, int(a.lifetime.Seconds())))
 	}
-	return ok
+	if !ok {
+		return "", false
+	}
+	return sess.username, true
 }
 
 func (a *adminAuth) revoke(r *http.Request) {
@@ -200,6 +239,10 @@ func (a *adminAuth) cookie(r *http.Request, token string, expires time.Time, max
 }
 
 func (a *adminAuth) createSession(w http.ResponseWriter, r *http.Request) error {
+	return a.createSessionForUser(w, r, a.config.Admin.Username)
+}
+
+func (a *adminAuth) createSessionForUser(w http.ResponseWriter, r *http.Request, username string) error {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return err
@@ -217,7 +260,7 @@ func (a *adminAuth) createSession(w http.ResponseWriter, r *http.Request) error 
 		}
 	}
 	a.sessions[key] = adminSession{
-		username:  a.config.Admin.Username,
+		username:  username,
 		createdAt: now,
 		expiresAt: expires,
 	}
@@ -255,7 +298,7 @@ func (a *adminAuth) protect(next http.Handler) http.Handler {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-		case "form":
+		case "form", "oidc":
 			w.Header().Set("Cache-Control", "no-store")
 			// Deliberately never inspect Authorization: cached Basic credentials
 			// and temporary Agent Bearer keys cannot establish an owner session.
@@ -264,7 +307,11 @@ func (a *adminAuth) protect(next http.Handler) http.Handler {
 				html := ext == ".html" || r.URL.Path == a.prefix || r.URL.Path == a.root() ||
 					(ext == "" && strings.Contains(r.Header.Get("Accept"), "text/html"))
 				if r.Method == http.MethodGet && !a.isAPIPath(r.URL.Path) && html {
-					http.Redirect(w, r, a.loginURL()+"?next="+url.QueryEscape(a.safeNext(r.URL.RequestURI())), http.StatusSeeOther)
+					loginTarget := a.loginURL()
+					if a.mode == "oidc" {
+						loginTarget = a.oidcLoginURL()
+					}
+					http.Redirect(w, r, loginTarget+"?next="+url.QueryEscape(a.safeNext(r.URL.RequestURI())), http.StatusSeeOther)
 				} else {
 					http.Error(w, "management login required", http.StatusUnauthorized)
 				}
@@ -378,14 +425,18 @@ func (a *adminAuth) status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	authenticated := false
+	username := ""
 	switch a.mode {
 	case "none":
 		authenticated = true
-	case "form":
-		authenticated = a.sessionValid(r)
+	case "form", "oidc":
+		username, authenticated = a.sessionUser(r)
 	case "basic":
 		user, pass, ok := r.BasicAuth()
 		authenticated = ok && a.validCredentials(user, pass)
+		if authenticated {
+			username = a.config.Admin.Username
+		}
 	case "proxy":
 		res, err := a.proxyAuthenticate(r)
 		if err == nil {
@@ -394,15 +445,19 @@ func (a *adminAuth) status(w http.ResponseWriter, r *http.Request) {
 			res.Body.Close()
 		}
 	}
+	loginURL := a.loginURL()
+	if a.mode == "oidc" {
+		loginURL = a.oidcLoginURL()
+	}
 	response := struct {
 		Mode          string `json:"mode"`
 		Authenticated bool   `json:"authenticated"`
 		Username      string `json:"username,omitempty"`
 		LoginURL      string `json:"login_url"`
 		LogoutURL     string `json:"logout_url"`
-	}{Mode: a.mode, Authenticated: authenticated, LoginURL: a.loginURL(), LogoutURL: a.logoutURL()}
-	if authenticated && (a.mode == "form" || a.mode == "basic") {
-		response.Username = a.config.Admin.Username
+	}{Mode: a.mode, Authenticated: authenticated, LoginURL: loginURL, LogoutURL: a.logoutURL()}
+	if authenticated && (a.mode == "form" || a.mode == "oidc" || a.mode == "basic") {
+		response.Username = username
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(response)
@@ -414,15 +469,36 @@ func (a *adminAuth) login(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "GET, POST")
 		return
 	}
-	if a.mode != "form" {
+	if a.mode == "oidc" {
+		if r.Method == http.MethodGet {
+			next := a.safeNext(r.URL.Query().Get("next"))
+			if a.sessionValid(r) {
+				http.Redirect(w, r, next, http.StatusSeeOther)
+				return
+			}
+			if r.URL.Query().Get("local") != "1" {
+				http.Redirect(w, r, a.oidcLoginURL()+"?next="+url.QueryEscape(next), http.StatusSeeOther)
+				return
+			}
+			if !a.config.Admin.OIDCLocalFallbackEnabled() {
+				http.Error(w, "local fallback login is not enabled", http.StatusNotFound)
+				return
+			}
+			a.loginPage(w, http.StatusOK, "", "", next)
+			return
+		}
+		if !a.config.Admin.OIDCLocalFallbackEnabled() {
+			http.Error(w, "local fallback login is not enabled", http.StatusNotFound)
+			return
+		}
+	} else if a.mode != "form" {
 		if r.Method == http.MethodGet {
 			http.Redirect(w, r, a.root(), http.StatusSeeOther)
 		} else {
 			http.Error(w, "form login is not enabled", http.StatusNotFound)
 		}
 		return
-	}
-	if r.Method == http.MethodGet {
+	} else if r.Method == http.MethodGet {
 		if a.sessionValid(r) {
 			http.Redirect(w, r, a.safeNext(r.URL.Query().Get("next")), http.StatusSeeOther)
 			return
@@ -462,7 +538,7 @@ func (a *adminAuth) logout(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w, "POST")
 		return
 	}
-	if a.mode != "form" {
+	if a.mode != "form" && a.mode != "oidc" {
 		http.Error(w, "form login is not enabled", http.StatusNotFound)
 		return
 	}
@@ -471,6 +547,11 @@ func (a *adminAuth) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	a.revoke(r)
 	http.SetCookie(w, a.cookie(r, "", time.Unix(1, 0), -1))
+	if a.mode == "oidc" {
+		a.clearOIDCTxCookie(w, r)
+		http.Redirect(w, r, a.loggedOutURL(), http.StatusSeeOther)
+		return
+	}
 	http.Redirect(w, r, a.loginURL(), http.StatusSeeOther)
 }
 
@@ -502,22 +583,23 @@ func (a *adminAuth) proxyAuthenticate(r *http.Request) (*http.Response, error) {
 }
 
 // With the deprecated root prefix the session cookie also accompanies room
-// requests. Remove only this owner's cookie, preserving Neko/viewer cookies.
-// Form mode additionally discards stale browser Basic credentials at dispatch.
+// requests. Remove only this owner's cookies, preserving Neko/viewer cookies.
+// Form and OIDC modes additionally discard stale browser Basic credentials at dispatch.
 func (a *adminAuth) withoutOwnerCredentials(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := r.Clone(r.Context())
 		_, secureErr := r.Cookie(adminSessionCookie)
 		_, plainErr := r.Cookie(adminPlainSessionCookie)
-		if secureErr == nil || plainErr == nil {
+		_, oidcTxErr := r.Cookie(oidcTxCookie)
+		if secureErr == nil || plainErr == nil || oidcTxErr == nil {
 			clean.Header.Del("Cookie")
 			for _, cookie := range r.Cookies() {
-				if cookie.Name != adminSessionCookie && cookie.Name != adminPlainSessionCookie {
+				if cookie.Name != adminSessionCookie && cookie.Name != adminPlainSessionCookie && cookie.Name != oidcTxCookie {
 					clean.AddCookie(cookie)
 				}
 			}
 		}
-		if a.mode == "form" {
+		if a.mode == "form" || a.mode == "oidc" {
 			for _, header := range r.Header.Values("Authorization") {
 				parts := strings.Fields(header)
 				if len(parts) != 0 && strings.EqualFold(parts[0], "Basic") {
@@ -540,7 +622,11 @@ func (a *adminAuth) loginPage(w http.ResponseWriter, status int, message, userna
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.WriteHeader(status)
+	action := a.loginURL()
+	if a.mode == "oidc" {
+		action += "?local=1"
+	}
 	_ = adminLoginTemplate.Execute(w, struct{ Action, Next, Error, Username string }{
-		Action: a.loginURL(), Next: next, Error: message, Username: username,
+		Action: action, Next: next, Error: message, Username: username,
 	})
 }

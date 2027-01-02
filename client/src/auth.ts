@@ -1,7 +1,7 @@
 import axios, { AxiosInstance } from 'axios'
 
 export interface ManagerAuthStatus {
-  mode: 'form' | 'basic' | 'proxy' | 'none';
+  mode: 'form' | 'oidc' | 'basic' | 'proxy' | 'none';
   authenticated: boolean;
   username?: string;
   login_url: string;
@@ -15,6 +15,10 @@ export const managerBasePath = location.origin + managerPath
 let authStatus: ManagerAuthStatus | null = null
 let redirecting = false
 
+function isSessionAuthMode(mode: ManagerAuthStatus['mode'] | undefined): boolean {
+  return mode === 'form' || mode === 'oidc'
+}
+
 export function safeReturnPath(candidate: string): string {
   const fallback = managerPath + '/'
   // eslint-disable-next-line no-control-regex -- Reject controls before URL normalization.
@@ -27,7 +31,7 @@ export function safeReturnPath(candidate: string): string {
 }
 
 function redirectToLogin(): void {
-  if (redirecting || authStatus?.mode !== 'form') return
+  if (redirecting || !authStatus || !isSessionAuthMode(authStatus.mode)) return
   redirecting = true
   const next = safeReturnPath(location.pathname + location.search + location.hash)
   location.replace(authStatus.login_url + '?next=' + encodeURIComponent(next))
@@ -35,10 +39,12 @@ function redirectToLogin(): void {
 
 function parseAuthStatus(data: unknown): ManagerAuthStatus {
   const status = data as Partial<ManagerAuthStatus> | null
-  if (!status || !['form', 'basic', 'proxy', 'none'].includes(status.mode || '') ||
+  const mode = status?.mode
+  const expectedLoginUrl = mode === 'oidc' ? managerPath + '/auth/oidc/login' : managerPath + '/auth/login'
+  if (!status || !['form', 'oidc', 'basic', 'proxy', 'none'].includes(mode || '') ||
       typeof status.authenticated !== 'boolean' ||
       (status.username !== undefined && typeof status.username !== 'string') ||
-      status.login_url !== managerPath + '/auth/login' ||
+      status.login_url !== expectedLoginUrl ||
       status.logout_url !== managerPath + '/auth/logout') {
     throw new Error('Invalid Manager authentication status response.')
   }
@@ -55,7 +61,7 @@ function parseAuthStatus(data: unknown): ManagerAuthStatus {
 export async function initializeManagerAuth(): Promise<ManagerAuthStatus | null> {
   const response = await axios.get<unknown>(managerBasePath + '/auth/status', { timeout: 15000 })
   authStatus = parseAuthStatus(response.data)
-  if (authStatus.mode === 'form' && !authStatus.authenticated) {
+  if (isSessionAuthMode(authStatus.mode) && !authStatus.authenticated) {
     redirectToLogin()
     return null
   }
@@ -64,7 +70,7 @@ export async function initializeManagerAuth(): Promise<ManagerAuthStatus | null>
 
 export function installManagerAuthInterceptor(client: AxiosInstance): void {
   client.interceptors.response.use(response => response, (error: unknown) => {
-    if (authStatus?.mode === 'form' && axios.isAxiosError(error) && error.response?.status === 401 && error.config) {
+    if (isSessionAuthMode(authStatus?.mode) && axios.isAxiosError(error) && error.response?.status === 401 && error.config) {
       const url = new URL(client.getUri(error.config), location.href)
       const apiPath = managerPath + '/api'
       if (url.origin === location.origin && (url.pathname === apiPath || url.pathname.startsWith(apiPath + '/'))) {

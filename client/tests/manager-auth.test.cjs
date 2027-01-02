@@ -159,15 +159,36 @@ test('Vue/API boot waits for status; authenticated mode receives the username an
   assert.equal(ui.app.textContent, '')
 })
 
-test('unauthenticated form mode navigates before mounting Vue or booting manager APIs, including the deprecated root', async () => {
-  for (const pathname of ['/manage/', '/prefix/manage/', '/', '/manage/index.html']) {
+test('unauthenticated form and oidc modes navigate before mounting Vue or booting manager APIs, including the deprecated root', async () => {
+  for (const mode of ['form', 'oidc']) {
+    for (const pathname of ['/manage/', '/prefix/manage/', '/', '/manage/index.html']) {
+      const h = harness(pathname)
+      h.state.status.mode = mode
+      h.state.status.authenticated = false
+      h.state.status.login_url = mode === 'oidc' ? h.prefix + '/auth/oidc/login' : h.prefix + '/auth/login'
+      const ui = boot(h)
+      await settle()
+      assert.equal(ui.mounts.length, 0)
+      assert.equal(h.requests.length, 1)
+      assert.deepEqual(h.redirects, [h.state.status.login_url + '?next=' + encodeURIComponent(pathname + '?view=rooms#agent')])
+    }
+  }
+})
+
+test('oidc mode authenticates and redirects expired-session manager API 401s to oidc login', async () => {
+  for (const pathname of ['/manage/', '/prefix/manage/', '/']) {
     const h = harness(pathname)
-    h.state.status.authenticated = false
-    const ui = boot(h)
-    await settle()
-    assert.equal(ui.mounts.length, 0)
-    assert.equal(h.requests.length, 1)
-    assert.deepEqual(h.redirects, [h.prefix + '/auth/login?next=' + encodeURIComponent(pathname + '?view=rooms#agent')])
+    h.state.status = {
+      mode: 'oidc',
+      authenticated: true,
+      username: 'ylang',
+      login_url: h.prefix + '/auth/oidc/login',
+      logout_url: h.prefix + '/auth/logout',
+    }
+    const status = await h.auth.initializeManagerAuth()
+    assert.deepEqual(plain(status), h.state.status)
+    await assert.rejects(h.generated().roomsList(), error => error.response.status === 401)
+    assert.deepEqual(h.redirects, [h.prefix + '/auth/oidc/login?next=' + encodeURIComponent(pathname + '?view=rooms#agent')])
   }
 })
 
@@ -282,24 +303,25 @@ function descendants(node) {
   return [node, ...(node.children || []).flatMap(descendants)]
 }
 
-test('rendered logout is a native POST form only in form mode, without username or credit links/footer', () => {
+test('rendered logout is a native POST form only in form and oidc modes, without username or credit links/footer', () => {
   const template = compiler.parseComponent(readFileSync(resolve(root, 'src/App.vue'), 'utf8')).template.content
   const compiled = compiler.compile(template)
   assert.deepEqual(compiled.errors, [])
   assert.doesNotMatch(template, /m1k1o|github\.com|<v-footer|auth\.username/)
   const render = compiler.compileToFunctions(template).render
   for (const prefix of ['/manage', '/nested/manage', '']) {
-    for (const mode of ['form', 'basic', 'proxy', 'none']) {
+    for (const mode of ['form', 'oidc', 'basic', 'proxy', 'none']) {
       const auth = { mode, authenticated: true, username: '<owner&name>', logout_url: prefix + '/auth/logout' }
       const instance = new Vue({ data: { auth }, render })
       const nodes = descendants(instance._render())
       const forms = nodes.filter(node => node.tag === 'form')
-      assert.equal(forms.length, mode === 'form' ? 1 : 0)
+      const expectsLogout = mode === 'form' || mode === 'oidc'
+      assert.equal(forms.length, expectsLogout ? 1 : 0)
       assert.ok(nodes.some(node => node.text && node.text.trim() === 'neko-rooms'))
       assert.ok(!nodes.some(node => node.tag === 'a'))
       assert.ok(!nodes.some(node => node.tag === 'v-footer'))
       assert.ok(!nodes.some(node => node.text && node.text.includes('<owner&name>')))
-      if (mode === 'form') {
+      if (expectsLogout) {
         assert.equal(forms[0].data.attrs.method, 'post')
         assert.equal(forms[0].data.attrs.action, auth.logout_url)
         assert.equal(forms[0].data.on, undefined) // No submit interception/JS auth protocol.
@@ -322,7 +344,7 @@ test('development proxy forwards public auth endpoints as well as the manager AP
   })
   const proxy = module.exports.devServer.proxy
   const [pattern] = Object.keys(proxy)
-  for (const path of ['/auth/status', '/auth/login', '/auth/logout', '/api/rooms', '/api/events?sse']) {
+  for (const path of ['/auth/status', '/auth/login', '/auth/logout', '/auth/logged-out', '/auth/oidc/login', '/auth/oidc/callback', '/api/rooms', '/api/events?sse']) {
     assert.match(path, new RegExp(pattern))
   }
   assert.doesNotMatch('/authorization', new RegExp(pattern))

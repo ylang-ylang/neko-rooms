@@ -119,7 +119,7 @@ func New(ApiManager types.ApiManager, roomConfig *config.Room, config *config.Se
 		// for more ideas, see: https://developer.github.com/v3/#cross-origin-resource-sharing
 		router.Use(cors.Handler(cors.Options{
 			AllowOriginFunc: func(r *http.Request, origin string) bool {
-				if auth.mode == "form" && (auth.isAPIPath(r.URL.Path) || auth.isAuthPath(r.URL.Path) ||
+				if (auth.mode == "form" || auth.mode == "oidc") && (auth.isAPIPath(r.URL.Path) || auth.isAuthPath(r.URL.Path) ||
 					(auth.prefix != "" && (r.URL.Path == auth.prefix || strings.HasPrefix(r.URL.Path, auth.root())))) {
 					return auth.sameOrigin(r, origin, false)
 				}

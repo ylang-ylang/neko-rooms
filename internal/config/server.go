@@ -2,10 +2,12 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -18,6 +20,67 @@ type ApprovalHub struct {
 	Secret    string
 }
 
+type AdminOIDC struct {
+	Issuer           string
+	InternalBaseURL  string
+	ClientID         string
+	ClientSecret     string
+	ClientSecretFile string
+	RedirectURL      string
+	AllowedSubjects  []string
+	AllowedEmails    []string
+	AllowedUsernames []string
+	Scopes           []string
+	LocalFallback    *bool
+}
+
+// LocalFallbackEnabled reports whether emergency ?local=1 fallback is permitted
+// by configuration. A nil LocalFallback defaults to true.
+func (o AdminOIDC) LocalFallbackEnabled() bool {
+	return o.LocalFallback == nil || *o.LocalFallback
+}
+
+// ResolveClientSecret returns the configured OIDC client secret, falling back
+// to reading and trimming ClientSecretFile when ClientSecret is empty.
+func (o AdminOIDC) ResolveClientSecret() (string, error) {
+	if secret := strings.TrimSpace(o.ClientSecret); secret != "" {
+		return secret, nil
+	}
+	secretFile := strings.TrimSpace(o.ClientSecretFile)
+	if secretFile == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(secretFile)
+	if err != nil {
+		return "", fmt.Errorf("cannot read admin.oidc.client_secret_file: %w", err)
+	}
+	secret := strings.TrimSpace(string(raw))
+	if secret == "" {
+		return "", fmt.Errorf("admin.oidc.client_secret_file is empty")
+	}
+	return secret, nil
+}
+
+// EffectiveScopes returns the deduplicated OIDC scope list, defaulting to
+// ["openid", "profile", "email"] and always including "openid".
+func (o AdminOIDC) EffectiveScopes() []string {
+	scopes := normalizeStringList(o.Scopes, true)
+	if len(scopes) == 0 {
+		return []string{"openid", "profile", "email"}
+	}
+	hasOpenID := false
+	for _, s := range scopes {
+		if s == "openid" {
+			hasOpenID = true
+			break
+		}
+	}
+	if !hasOpenID {
+		scopes = append([]string{"openid"}, scopes...)
+	}
+	return scopes
+}
+
 type Admin struct {
 	Static           string
 	PathPrefix       string
@@ -27,17 +90,118 @@ type Admin struct {
 	Password         string
 	SessionTTL       time.Duration
 	SessionStorePath string
+	OIDC             AdminOIDC
+}
+
+// OIDCLocalFallbackEnabled reports whether ?local=1 form login is active in
+// OIDC mode (enabled by config AND both local username and password are set).
+func (a Admin) OIDCLocalFallbackEnabled() bool {
+	return a.OIDC.LocalFallbackEnabled() && a.Username != "" && a.Password != ""
+}
+
+func validateAdminHTTPURL(name, raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s must be a valid http(s) URL without credentials, query, or fragment", name)
+	}
+	return nil
+}
+
+func normalizeStringList(items []string, splitSpaces bool) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		var parts []string
+		if splitSpaces {
+			parts = strings.FieldsFunc(item, func(r rune) bool {
+				return r == ',' || unicode.IsSpace(r)
+			})
+		} else {
+			parts = strings.Split(item, ",")
+		}
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if _, ok := seen[part]; ok {
+				continue
+			}
+			seen[part] = struct{}{}
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func parseViperStringList(key string, splitSpaces bool) []string {
+	raw := viper.Get(key)
+	switch v := raw.(type) {
+	case nil:
+		return nil
+	case string:
+		return normalizeStringList([]string{v}, splitSpaces)
+	case []string:
+		return normalizeStringList(v, splitSpaces)
+	case []any:
+		items := make([]string, 0, len(v))
+		for _, elem := range v {
+			if elem == nil {
+				continue
+			}
+			items = append(items, fmt.Sprint(elem))
+		}
+		return normalizeStringList(items, splitSpaces)
+	default:
+		return normalizeStringList([]string{fmt.Sprint(v)}, splitSpaces)
+	}
 }
 
 // AuthenticationMode resolves the effective manager authentication mode. The
 // empty struct value retains Basic auth for existing Go callers; configured
 // servers default to form auth instead. Proxy authentication takes precedence.
 func (a Admin) AuthenticationMode() (string, error) {
-	if a.AuthMode != "" && a.AuthMode != "form" && a.AuthMode != "basic" {
-		return "", fmt.Errorf("unknown admin.auth_mode %q: expected form or basic", a.AuthMode)
+	if a.AuthMode != "" && a.AuthMode != "form" && a.AuthMode != "basic" && a.AuthMode != "oidc" {
+		return "", fmt.Errorf("unknown admin.auth_mode %q: expected form, basic, or oidc", a.AuthMode)
 	}
 	if a.ProxyAuth != "" {
 		return "proxy", nil
+	}
+	if a.AuthMode == "oidc" {
+		if (a.Username == "") != (a.Password == "") {
+			return "", fmt.Errorf("admin.username and admin.password must both be configured, or both omitted")
+		}
+		if strings.TrimSpace(a.OIDC.Issuer) == "" {
+			return "", fmt.Errorf("admin.oidc.issuer is required when admin.auth_mode=oidc")
+		}
+		if err := validateAdminHTTPURL("admin.oidc.issuer", a.OIDC.Issuer); err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(a.OIDC.InternalBaseURL) != "" {
+			if err := validateAdminHTTPURL("admin.oidc.internal_base_url", a.OIDC.InternalBaseURL); err != nil {
+				return "", err
+			}
+		}
+		if strings.TrimSpace(a.OIDC.RedirectURL) != "" {
+			if err := validateAdminHTTPURL("admin.oidc.redirect_url", a.OIDC.RedirectURL); err != nil {
+				return "", err
+			}
+		}
+		if strings.TrimSpace(a.OIDC.ClientID) == "" {
+			return "", fmt.Errorf("admin.oidc.client_id is required when admin.auth_mode=oidc")
+		}
+		if strings.TrimSpace(a.OIDC.ClientSecret) == "" && strings.TrimSpace(a.OIDC.ClientSecretFile) != "" {
+			if _, err := a.OIDC.ResolveClientSecret(); err != nil {
+				return "", err
+			}
+		}
+		if len(normalizeStringList(a.OIDC.AllowedSubjects, false)) == 0 &&
+			len(normalizeStringList(a.OIDC.AllowedEmails, false)) == 0 &&
+			len(normalizeStringList(a.OIDC.AllowedUsernames, false)) == 0 {
+			return "", fmt.Errorf("admin.oidc requires at least one non-empty allowlist (allowed_subjects, allowed_emails, or allowed_usernames)")
+		}
+		return "oidc", nil
 	}
 	if a.Username == "" && a.Password == "" {
 		return "none", nil
@@ -156,7 +320,7 @@ func (s *Server) Init(cmd *cobra.Command) error {
 		return err
 	}
 
-	cmd.PersistentFlags().String("admin.auth_mode", "form", "admin authentication: form (session login) or basic (legacy browser prompt); proxy_auth takes precedence")
+	cmd.PersistentFlags().String("admin.auth_mode", "form", "admin authentication: form (session login), oidc (OpenID Connect SSO), or basic (legacy browser prompt); proxy_auth takes precedence")
 	if err := viper.BindPFlag("admin.auth_mode", cmd.PersistentFlags().Lookup("admin.auth_mode")); err != nil {
 		return err
 	}
@@ -173,6 +337,63 @@ func (s *Server) Init(cmd *cobra.Command) error {
 
 	cmd.PersistentFlags().Duration("admin.session_ttl", 30*24*time.Hour, "sliding lifetime for persistent owner web sessions")
 	if err := viper.BindPFlag("admin.session_ttl", cmd.PersistentFlags().Lookup("admin.session_ttl")); err != nil {
+		return err
+	}
+
+	// Admin OIDC
+
+	cmd.PersistentFlags().String("admin.oidc.issuer", "", "OIDC issuer URL (e.g. https://auth.cn.csylang.cn)")
+	if err := viper.BindPFlag("admin.oidc.issuer", cmd.PersistentFlags().Lookup("admin.oidc.issuer")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.internal_base_url", "", "optional internal base URL for OIDC discovery, token exchange, and JWKS backchannel requests")
+	if err := viper.BindPFlag("admin.oidc.internal_base_url", cmd.PersistentFlags().Lookup("admin.oidc.internal_base_url")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.client_id", "", "OIDC client ID")
+	if err := viper.BindPFlag("admin.oidc.client_id", cmd.PersistentFlags().Lookup("admin.oidc.client_id")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.client_secret", "", "OIDC client secret")
+	if err := viper.BindPFlag("admin.oidc.client_secret", cmd.PersistentFlags().Lookup("admin.oidc.client_secret")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.client_secret_file", "", "optional path to a file containing the OIDC client secret (used when admin.oidc.client_secret is empty)")
+	if err := viper.BindPFlag("admin.oidc.client_secret_file", cmd.PersistentFlags().Lookup("admin.oidc.client_secret_file")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.redirect_url", "", "optional explicit OIDC callback URL (defaults to <request-origin><admin.path_prefix>/auth/oidc/callback)")
+	if err := viper.BindPFlag("admin.oidc.redirect_url", cmd.PersistentFlags().Lookup("admin.oidc.redirect_url")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.allowed_subjects", "", "comma-separated list of allowed OIDC sub claims")
+	if err := viper.BindPFlag("admin.oidc.allowed_subjects", cmd.PersistentFlags().Lookup("admin.oidc.allowed_subjects")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.allowed_emails", "", "comma-separated list of allowed OIDC email claims (requires email_verified=true)")
+	if err := viper.BindPFlag("admin.oidc.allowed_emails", cmd.PersistentFlags().Lookup("admin.oidc.allowed_emails")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.allowed_usernames", "", "comma-separated list of allowed OIDC preferred_username claims")
+	if err := viper.BindPFlag("admin.oidc.allowed_usernames", cmd.PersistentFlags().Lookup("admin.oidc.allowed_usernames")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().String("admin.oidc.scopes", "openid,profile,email", "comma- or space-separated OIDC scopes")
+	if err := viper.BindPFlag("admin.oidc.scopes", cmd.PersistentFlags().Lookup("admin.oidc.scopes")); err != nil {
+		return err
+	}
+
+	cmd.PersistentFlags().Bool("admin.oidc.local_fallback", true, "allow emergency ?local=1 form login in OIDC mode when local admin username and password are also configured")
+	if err := viper.BindPFlag("admin.oidc.local_fallback", cmd.PersistentFlags().Lookup("admin.oidc.local_fallback")); err != nil {
 		return err
 	}
 
@@ -235,6 +456,20 @@ func (s *Server) Set() {
 	// explicitly configured, incomplete credentials.
 	if s.Admin.Password == "" && !viper.IsSet("admin.username") {
 		s.Admin.Username = ""
+	}
+	localFallback := viper.GetBool("admin.oidc.local_fallback")
+	s.Admin.OIDC = AdminOIDC{
+		Issuer:           strings.TrimSpace(viper.GetString("admin.oidc.issuer")),
+		InternalBaseURL:  strings.TrimSpace(viper.GetString("admin.oidc.internal_base_url")),
+		ClientID:         strings.TrimSpace(viper.GetString("admin.oidc.client_id")),
+		ClientSecret:     strings.TrimSpace(viper.GetString("admin.oidc.client_secret")),
+		ClientSecretFile: strings.TrimSpace(viper.GetString("admin.oidc.client_secret_file")),
+		RedirectURL:      strings.TrimSpace(viper.GetString("admin.oidc.redirect_url")),
+		AllowedSubjects:  parseViperStringList("admin.oidc.allowed_subjects", false),
+		AllowedEmails:    parseViperStringList("admin.oidc.allowed_emails", false),
+		AllowedUsernames: parseViperStringList("admin.oidc.allowed_usernames", false),
+		Scopes:           parseViperStringList("admin.oidc.scopes", true),
+		LocalFallback:    &localFallback,
 	}
 	if _, err := s.Admin.AuthenticationMode(); err != nil {
 		panic(fmt.Errorf("invalid admin authentication configuration: %w", err))
